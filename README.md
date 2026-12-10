@@ -12,9 +12,11 @@ Three things keep it useful:
 
 - **One static binary.** Pure-Go SQLite (`modernc.org/sqlite`). No cgo,
   no extensions to load, no Python sidecar.
-- **Zero network.** Nothing leaves your machine. `aii ask` optionally
-  shells out to a local LLM CLI (`claude`, `codex`, `ollama`), but only
-  when you ask it to.
+- **Local-first.** Nothing leaves your machine unless you opt in.
+  `aii ask` can shell out to a local LLM CLI (`claude`, `codex`,
+  `ollama`), and `aii sync` can replicate your index — end-to-end
+  encrypted — to storage *you* control, but both are off until you
+  turn them on. Indexing, search, and MCP work fully offline.
 - **Agent-native.** A stdio MCP server, stable cite tokens, ndjson
   output on pipes, token budgets, and sliced reads — so an agent can
   drive it without regex-parsing pretty tables.
@@ -128,8 +130,15 @@ per-session transactions.
 
 pi files are append-only and tail-follow by byte offset like the other JSONL sources. opencode, Gemini CLI, and Copilot Chat rewrite earlier messages in place, so aii re-reads a whole session when it changes (by row counts and update times for opencode, by file size and mtime for the others) and replaces what it had indexed for it.
 
-Incremental by default; `--full` wipes state and reindexes. `--verbose`
-logs each session as it's written and runs an `ANALYZE` at the end.
+Incremental by default; `--full` wipes state and reindexes. A full run
+then merges the full-text indexes, so they do not keep a copy of
+everything it replaced; run
+[`aii compact`](#aii-compact--shrink-the-database-file) afterwards to
+return the space that merge frees to the filesystem. `--verbose`
+logs each session as it's written, logs each item a source skips, and
+runs an `ANALYZE` at the end. Without it, a source logs only its
+summary line, so a scheduled run stays a few lines long however many
+items it walks past.
 
 **Redaction.** By default, common secret shapes (Anthropic/OpenAI/GitHub
 tokens, AWS access keys, JWTs, PEM-armored private keys, passwords in
@@ -250,6 +259,67 @@ below.
 `stats` prints session/message counts per agent and the latest
 timestamp. `doctor` shows the DB path, source paths, and per-agent
 counts — run it first if something looks off.
+
+### `aii compact` — shrink the database file
+
+```
+aii compact [--no-vacuum] [--quiet]
+```
+
+Merges both full-text indexes and then rewrites the database without
+the pages that merge frees.
+
+FTS5 does not erase a deleted message's terms. The delete trigger
+appends a marker, and the terms and the marker both stay on disk until
+a merge discards them. Reindexing a transcript deletes and reinserts
+its messages, so an index that has been rebuilt a few times holds
+several copies of text no search can return. SQLite merges small runs
+of segments as they are written, but on a large index those automatic
+merges never reach the oldest segments.
+
+`aii index --full` merges the indexes itself, which stops the growth.
+`aii compact` is what gives the space back: run it once on a database
+that is already large, or after a full reindex when you want the file
+smaller rather than reused.
+
+Both steps hold SQLite's write lock for minutes on a large database,
+so `aii compact` takes the index lock and refuses to run while an
+indexer holds it.
+
+Emptying the write-ahead log is what hands the space back, and that
+needs every reader out of the way. If another aii process is reading
+the database — `aii serve`, `aii tui`, a query — `aii compact` waits a
+few seconds, then says so and exits non-zero. The database is intact
+and the merge is kept; only the space is still spoken for, and the
+next index run or `aii compact` releases it. `aii index` reports the
+same condition and still indexes.
+
+Both also need temporary disk space. The merge goes through the
+write-ahead log, which grows to about the size of the indexes it
+rewrites. `VACUUM` writes a second copy of the database and a
+temporary file alongside it, so it can need [up to twice the size of
+the database](https://www.sqlite.org/lang_vacuum.html), part of it in
+the temporary directory, which may be on another volume. Keep that
+much free; `VACUUM` rolls back and leaves the original intact if it
+runs out. Pass `--no-vacuum` to merge the indexes and leave the freed
+pages inside the file for later writes to reuse.
+
+### `aii usage` — token usage over time
+
+```
+aii usage --since 2026-01-01 --by month
+aii usage --since 30d --by day,model
+aii usage --since 7d --by session --limit 10
+aii usage --agent codex --by workspace --json
+```
+
+Reports the input, output, cache write, and cache read tokens that the index recorded from Claude Code and Codex transcripts. `--by` takes one or more of `day`, `month`, `model`, `agent`, `workspace`, and `session` (default `day`). Days and months use your local time zone. A bare date in `--since` or `--until` is a whole local day, so `--since 2026-01-05 --until 2026-01-05` covers that one day. Output follows the other list commands: a table on a terminal, ndjson when piped, or `--json` for one object with `rows` and `totals`.
+
+aii records usage as it indexes and keeps it after the agent deletes the transcript, so history extends past Claude Code's 30-day transcript retention. To record usage for transcripts indexed before this feature existed, run `aii index --full` once.
+
+- **Claude Code**: each API response counts once, keyed by its message id and request id (the message id alone when the line has no request id). Claude Code writes one transcript line per content block of a response, and a resumed session copies earlier responses into its new transcript; neither is counted twice. Subagent transcripts (`<session>/subagents/`) count toward the session that started them.
+- **Codex**: rollouts log a running total for the session (`token_count` events). Each day gets the increase recorded that day. When the running total starts over, for example after the session is resumed, aii counts the new total in full instead of losing it. Codex counts cached input inside its input tokens; aii reports that part as cache read and the rest as input.
+- Other agents don't record usage yet. Cursor stores token counts on only a small fraction of its messages, and the remaining agents are not wired up.
 
 ### `aii serve` / `aii ui` / `aii tui`
 
@@ -409,6 +479,70 @@ Claude Code auto-loads skills on startup and will trigger this one
 whenever the user says "remember when…", "last time…", "how did I
 fix…", etc. Pairs with either the MCP server or the CLI.
 
+## Sync across machines (end-to-end encrypted)
+
+`aii sync` replicates your indexed sessions between machines through
+storage you already have — an S3-compatible bucket (AWS, Cloudflare R2,
+Backblaze B2, MinIO) or any synced folder (Dropbox, iCloud Drive,
+Syncthing, an NFS mount). There is no aii server and no account:
+everything is encrypted and authenticated on your machine before
+upload, with a key derived from a passphrase only you know.
+
+```sh
+# First machine — creates the encrypted repo
+aii sync init --remote s3://my-bucket/aii        # or: --remote ~/Dropbox/aii-sync
+aii sync                                          # pull + push
+
+# Every other machine — same command, same passphrase
+aii sync init --remote s3://my-bucket/aii
+aii sync
+
+# Keep it fresh automatically (runs sync after each background index)
+aii cron install --sync
+```
+
+S3 credentials come from `AII_SYNC_S3_ACCESS_KEY_ID` /
+`AII_SYNC_S3_SECRET_ACCESS_KEY`, the standard `AWS_*` variables, or
+flags at init (stored 0600). Non-AWS endpoints work via
+`--endpoint https://... --region auto`.
+
+**What the storage provider can see:** object sizes, upload timing, and
+pseudonymous object names (HMAC of session ids). **What it cannot see:**
+any message content, titles, workspaces, or session identifiers. Every
+object is age-encrypted and HMAC-authenticated; a tampered, replayed, or
+foreign object is rejected before decryption. Note that anyone with
+*read* access to your bucket can try passphrases offline — pick a long
+one (a diceware phrase, not a word).
+
+Details worth knowing:
+
+- **Conflict-safe by construction.** Sessions sync as immutable,
+  versioned bundles; two machines pushing concurrently can't clobber
+  each other. Divergent histories (e.g. a rotated transcript) supersede
+  by epoch — they are never interleaved, and cite tokens stay stable
+  across machines.
+- **Redaction still applies.** Content is scrubbed at index time, and
+  re-scrubbed on pull, so a `--no-redact` machine can't seed secrets
+  into the others.
+- **Deleting something everywhere:** `aii sync purge <session>` removes
+  a session from the remote and stops all future pushes; each machine
+  additionally runs `purge --local` to drop its own copy. Plain local
+  deletion would be re-pulled — purge is the supported path.
+- **Recovery:** the passphrase (plus the wrapped key object in your
+  bucket) is the only way to join new machines. Lose the passphrase and
+  every machine's key file, and the remote data is unrecoverable.
+- **First pull is slow on big corpora.** Joining a machine to a large
+  repo rebuilds the local FTS index message-by-message, which is
+  CPU-bound and takes about as long as the first `aii index` did
+  (~50 min for ~300k messages on an M-series Mac; progress is
+  reported). Every sync after that is incremental and takes seconds.
+  The indexer is never blocked: the index lock is only held in short
+  bursts between network fetches.
+- **v1 limitations:** no key rotation (re-init under a new prefix to
+  rotate), no automatic deletion propagation beyond purge, and
+  `--workspace` filters won't match sessions whose workspace path came
+  from another machine.
+
 ## Configuration
 
 Environment variables:
@@ -421,6 +555,8 @@ Environment variables:
 | `AII_AIDER_ROOTS` | Extra directories to search for `.aider.chat.history.md`, separated by `:` (`;` on Windows). |
 | `NO_COLOR`      | Disable ANSI color in pretty output.                     |
 | `FORCE_COLOR`   | Force ANSI color even when piped.                        |
+| `AII_SYNC_PASSPHRASE` | Sync passphrase for non-interactive `sync init`.   |
+| `AII_SYNC_S3_ACCESS_KEY_ID` / `AII_SYNC_S3_SECRET_ACCESS_KEY` | S3 credentials for `aii sync` (fall back to `AWS_*`, then the sync config file). |
 
 ## Architecture
 
@@ -449,10 +585,18 @@ virtual tables (`messages_fts`, `messages_fts_tri`) are kept in sync
 via triggers. `store.Search` UNIONs both, dedupes by message id, ranks
 sessions by best bm25, and returns the top-K with up to 3 excerpts.
 
-Schema lives in `internal/store/schema.go`. Two idempotent migrations
-run on open: adding a `summary` column, and wiring the trigram triggers
-(the second is the migration that also rebuilds the trigram shadow
-index if it's empty).
+Schema lives in `internal/store/schema.go`. Opening the database applies
+the cheap idempotent migrations: the added columns (`summary`,
+`token_usage.seq`, `index_state.needs_reindex`) and the trigram
+triggers. The rebuilds that read every message — the trigram shadow
+index and the search covering index — run only in `store.OpenForIndex`,
+which `aii index` calls while it holds the index lock. A query command
+would otherwise hold SQLite's single write lock for minutes and the
+index run would lose batches to `SQLITE_BUSY`.
+
+A batch that still cannot be written sets `index_state.needs_reindex`
+for its file, and the next run reads that file from the start instead
+of skipping it as unchanged.
 
 ## Troubleshooting
 
@@ -469,6 +613,9 @@ index if it's empty).
   "params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":
   {"name":"smoke","version":"0"}}}' | aii mcp` — you should see a JSON
   response. Real errors go to stderr.
+- **The database is much larger than the transcripts it indexes.** The
+  full-text indexes are probably holding text that reindexing
+  replaced. Run `aii compact`.
 - **`aii doctor`** is the canonical "is everything wired up" check.
 
 ## Contributing

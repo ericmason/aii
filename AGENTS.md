@@ -148,14 +148,103 @@ go build -o /tmp/aii ./cmd/aii          # binary
 go vet ./...                            # static check
 ```
 
-There's no test suite yet; validate with live smoke tests against
-`~/.local/share/aii/aii.db`. Install to `~/.local/bin/aii` after
-changes.
+```sh
+go test ./...                           # parser fixtures and CLI unit tests
+```
+
+Tests cover the source parsers and parts of the CLI. Back them with a
+live smoke test against a *copy* of `~/.local/share/aii/aii.db`
+(`AII_DB=/path/to/copy aii index`), never the real one. Install to
+`~/.local/bin/aii` after changes.
+
+### Logging from a source
+
+A source's scan walks thousands of items on every scheduled run, so a
+line per item fills the scheduler's log forever. Log expected per-item
+outcomes — a skipped record, a store the parser already counts in its
+summary — through `logx.Verbosef`, which prints only under
+`aii index --verbose`. Keep `log.Printf` for real errors and for the
+one summary line a source writes per scan, and count every item in
+that summary so a reader can tell nothing went missing.
+
+Quiet one named condition, never a whole error path. A helper that
+returns both "this record is empty" and "this database is locked" has
+to tell them apart for you: give the expected case a sentinel error,
+match it with `errors.Is`, and let everything else print. Reading the
+error's text is not telling them apart — check the catalog, the file,
+or whatever states the condition directly. `errEmptyValue` and
+`errNoItemTable` in `internal/source/cursor/cursor.go` are the
+examples.
+
+### The index lock
+
+One indexer runs at a time, and `aii compact` counts as one because it
+is the other command that writes. `acquireIndexLock` in `cmd/aii/autoindex.go`
+holds an exclusive advisory lock on `.index.lock` (`flock` on unix,
+`LockFileEx` on Windows — `cmd/aii/filelock_*.go`) for the whole run, so
+the kernel releases it when the process exits or is killed. Two rules
+keep it sound:
+
+- **Never unlink the lock file.** One process can lock an unlinked inode
+  while another locks a new file at the same path, and both would run.
+  Release truncates the file instead.
+- **The PID in the file is for display only.** `aii cron status` prints
+  it. Deciding ownership from a PID's liveness is what let two runs that
+  both saw a dead PID remove the file and each claim the lock. The one
+  exception is the transitional block in `acquireIndexLock`, which
+  stands aside while the file names another live process because aii
+  0.6.0 and earlier took no advisory lock; delete it, and its twin in
+  `indexLocked`, once no such binary is in use. A process that exited
+  but has not been reaped still has a process table entry, so a zombie
+  indexer reads as live and costs a skipped interval until its parent
+  reaps it.
+- **"The lock cannot be evaluated" is a third outcome, never "held".**
+  `acquireIndexLock` and `indexLocked` return an error for a lock file
+  they cannot open and for a filesystem whose locks fail (ENOLCK,
+  ENOTSUP). Folding that into "another indexer is running" stops
+  scheduled indexing silently, because `--quiet` hides the message and
+  the exit status stays 0. `aii index` returns the error; `aii cron
+  status` prints `Lock:  unknown`.
+- **Probe with a shared lock, and retry before giving up.**
+  `aii cron status` must not make a scheduled run skip its interval, so
+  the probe takes `LOCK_SH` and `acquireIndexLock` retries for
+  `lockRetryWindow` before concluding the lock is held.
+- **On Windows the lock covers one byte past the end of the file**, not
+  the whole range. Windows byte-range locks are mandatory: locking the
+  range that holds the PID would make every other handle's read fail,
+  and `aii cron status` would report pid 0 for every running indexer.
+
+### The scheduled job's environment
+
+Everything about a scheduled run follows from the DB path: which
+database it indexes, and which `cron.log` it writes and trims. The
+installer takes that path from `AII_DB`, so `buildLaunchdPlist`,
+`cronLine`, and `schtasksAction` all pass `AII_DB` to the job when it is
+set. Add any further environment the indexer needs to all three.
+
+Three rules go with that:
+
+- **Resolve the path at install time.** `dbEnvOverride` and `dataDir`
+  return absolute paths, because launchd runs the job from `/` and cron
+  from `$HOME`, so a relative `AII_DB` would send the job elsewhere.
+- **Quote every path, not just the new one.** The crontab line runs
+  through `/bin/sh`, so the binary's path and the log's path go through
+  `shellQuote` along with the database's. `shellQuote` also escapes `%`,
+  which cron reads as a newline.
+- **Refuse a command Task Scheduler would mangle.** `schtasksAction`
+  rejects a `%` in the path, which `cmd` expands even inside quotes with
+  no escape available on a command line, and a command over the
+  documented 262-character `/TR` limit.
+
+`aii index` trims `cron.log` to its last 1 MiB once it passes 8 MiB
+(`trimLogFile` in `cmd/aii/cron.go`). The trim rewrites the file in
+place, because launchd and the crontab `>>` redirect both hold it open
+in append mode while the indexer runs.
 
 ### Module layout
 
 ```
-cmd/aii/                 # CLI. One package, main.go + color.go.
+cmd/aii/                 # CLI. One package: main.go, color.go, sync.go, cron.go…
 internal/source/         # source.Source interface + per-agent parsers.
 internal/source/claudecode
 internal/source/codex
@@ -169,6 +258,8 @@ internal/source/cline        # Cline and Roo Code task storage (one parser)
 internal/indexer/        # orchestrates Sources → single writer goroutine
 internal/redact/         # regex-based secret scrubber used by the indexer
 internal/store/          # sqlite schema, hybrid FTS search, migrations
+internal/cloudsync/      # E2EE cross-machine sync engine (age + HMAC)
+internal/cloudsync/remote# Remote iface: dir backend + S3 (stdlib SigV4)
 internal/web/            # local HTTP UI + assets (embed.FS)
 internal/tui/            # bubbletea two-pane UI
 internal/mcpserver/      # stdio MCP server wrapping store
@@ -176,8 +267,11 @@ internal/mcpserver/      # stdio MCP server wrapping store
 
 Dependencies kept minimal: `modernc.org/sqlite` (pure Go),
 `charmbracelet/bubbletea+bubbles+lipgloss`, `mark3labs/mcp-go`,
+`filippo.io/age` + `golang.org/x/crypto`/`x/term` (sync),
 `mattn/go-isatty` (indirect). **Don't add cgo.** The "one static
-binary, zero network" promise is the whole design.
+binary, local-first" promise is the whole design: the ONLY code that
+may touch the network is `internal/cloudsync` behind the explicit
+`aii sync` opt-in (and `aii ask` shelling to a local CLI).
 
 ### Key invariants
 
@@ -188,7 +282,45 @@ binary, zero network" promise is the whole design.
 - **External-content FTS gotcha.** `messages_fts` and
   `messages_fts_tri` are external-content tables. `COUNT(*)` delegates
   to `messages`, not the FTS shadow. Use `<table>_docsize` to detect
-  empty indexes — see `migrateTrigram`.
+  empty indexes — see `trigramIndexStale`, and read both counts in one
+  transaction: in separate statements a concurrent writer makes a
+  current index look stale.
+- **A delete leaves its text in the FTS index.** FTS5 answers the
+  delete trigger by appending a marker; the old terms and the marker
+  both stay on disk until a merge discards them. Reindexing a
+  transcript deletes and reinserts its messages, so anything that
+  replaces a large share of the corpus has to merge afterwards or the
+  indexes keep a copy of what it replaced. `aii index --full` calls
+  `store.OptimizeFTS`; `aii compact` calls it and then `store.Vacuum`,
+  which is what returns the freed pages to the filesystem. Both are
+  long writes under the index lock, by the rule below. Don't add the
+  merge to incremental runs: the scheduler fires every five minutes
+  and the merge reads and rewrites the whole index.
+- **A checkpoint reports a blocked reader in its result row, not as an
+  error.** `PRAGMA wal_checkpoint(TRUNCATE)` returns `busy, log,
+  checkpointed`; a reader that holds the log gives `busy` 1 and a
+  non-zero `log`, and the pragma itself succeeds. Run it through
+  `Exec` and the log keeps a full copy of the database while the code
+  reads it as emptied. Call `store.CheckpointTruncate`, which reads
+  the row, retries, and returns `store.ErrCheckpointBusy`.
+- **Only an index run rebuilds.** `store.Open` applies the cheap
+  migrations; the rebuilds that read every message belong to
+  `store.OpenForIndex`, which runs under the index lock. A query
+  command that rebuilds holds the write lock for minutes and the
+  indexer loses batches to `SQLITE_BUSY`.
+- **A batch is one transaction, and a batch that fails is reindexed.**
+  `indexer.apply` writes the delete, the session, the messages, the
+  usage, and the index state together, retrying while the lock is held.
+  A batch that still fails sets `index_state.needs_reindex` for its
+  file; every source turns that into a from-the-start reparse through
+  `source.FullForFile`. Never advance index state for a batch that did
+  not commit.
+- **A batch marks the `index_state` row its source reads back.** The
+  indexer marks `Batch.MarkKey()`, which is `State.SourcePath` unless
+  the source set `ReindexKey`. A source whose batch carries a key it
+  never looks up again (Aider's per-chat key, the old path Gemini and
+  Copilot delete when a session migrates) must set `ReindexKey` to the
+  file it does look up, or a deferred batch is lost for good.
 - **Triggers must be rewired, not additive.** `CREATE TRIGGER IF NOT
   EXISTS` is a no-op when the trigger exists with a different body.
   The trigram migration drops and recreates all three message
@@ -197,6 +329,36 @@ binary, zero network" promise is the whole design.
   stay `AS MATERIALIZED` — the planner otherwise tries to inline
   `bm25()`/`snippet()` into window functions and errors with
   "unable to use function bm25 in the requested context".
+- **Sync invariants** (`internal/cloudsync`):
+  - Pull-imported sessions get synthetic `aii-sync://` source paths
+    (`store.SyntheticSourcePath`). Never write one from an indexer
+    path, and never let a pull overwrite a real path — that's what
+    `UpsertSessionFromSync` exists for.
+  - Remote bundle objects are immutable: written only via
+    `PutIfAbsent`, never overwritten. New content = new version key
+    `bundles/<name>/<epoch>-<count>-<head8>.age`.
+  - Consistency is hash-chain prefix + epoch, never raw message
+    counts. Divergence supersedes (epoch bump); it must never be
+    merged by ordinal.
+  - Exactly one side resolves a same-epoch conflict, and it is the
+    pull: `applyBundle` keeps local content and claims the next epoch,
+    so the following push supersedes. Push can't do it — when the
+    remote is the longer side it has to defer — so if you remove the
+    bump, the session stays in conflict on both sides forever.
+  - GC only deletes a version it can prove is obsolete: any lower
+    epoch, or a shorter same-epoch version whose chain head matches a
+    prefix of the local copy that best holds. A shorter count alone is
+    not proof of ancestry — a divergent sibling can be shorter.
+  - `PutIfAbsent`'s check-then-put fallback (providers without
+    `If-None-Match`) is only safe for keys under `bundles/`, which name
+    their own contents. `keys/master.age` and the repo marker get a
+    read-back, and a mismatch is reported as `ErrExists`.
+  - Bundles are Encrypt-then-MAC; verify the MAC (which binds the
+    object key) before any decryption. The age recipient key never
+    lands on the remote in plaintext.
+  - Lock discipline: `.sync.lock` serializes the sync workflow;
+    `.index.lock` is taken only around local SQLite apply phases.
+    Network I/O must never run while holding `.index.lock`.
 
 ### Adding a new source
 
@@ -215,7 +377,8 @@ binary, zero network" promise is the whole design.
    --json` and the cite-token regex.
 4. Update `README.md` (source list) and this file.
 5. Never write to the agent's data. Open SQLite stores with `mode=ro` (not `immutable=1`, which ignores a live WAL), and skip the source in `--redact-sources`.
-6. Test the parser with synthetic fixtures in `internal/source/<name>/*_test.go`, including a second index pass that adds no rows.
+6. If the agent's files record token counts, put them in `Batch.Usage` (`store.Usage`). Give each API request a stable `Key` so reading the same bytes twice stores one row, and set `Cumulative` when the agent logs running totals instead of per-request counts. For running totals, set `Seq` to the line's absolute byte offset in the file (not the offset within the bytes read this run); reports order running totals by timestamp, then `Seq`, and treat any count that drops as a restart. Usage rows are keyed by session uid, not `sessions.id`, and `DeleteBySourcePath` leaves them in place; keep it that way, because usage must outlive the transcript.
+7. Test the parser with synthetic fixtures in `internal/source/<name>/*_test.go`, including a second index pass that adds no rows.
 
 ### Recording real sessions for parser tests
 

@@ -22,6 +22,7 @@ import (
 	"os/exec"
 	"runtime"
 
+	"github.com/ericmason/aii/internal/cloudsync"
 	"github.com/ericmason/aii/internal/indexer"
 	"github.com/ericmason/aii/internal/mcpserver"
 	"github.com/ericmason/aii/internal/source"
@@ -39,7 +40,7 @@ import (
 	"github.com/ericmason/aii/internal/web"
 )
 
-const aiiVersion = "0.5.1"
+const aiiVersion = "0.6.3"
 
 const usageText = `aii — search every AI chat you've had locally
 
@@ -60,11 +61,17 @@ Usage:
   aii related <uid> [--limit 10] [--agent ..]  # find similar sessions
   aii mcp                                       # stdio MCP server for agent use
   aii stats
+  aii usage   [--since 30d|2026-01-01] [--until 2026-02-01] [--agent ..] [--workspace DIR]
+                [--by day|month|model|agent|workspace|session[,..]] [--limit N]
+                [--json|--ndjson|--pretty | --format pretty|json|ndjson]
   aii serve   [--addr 127.0.0.1:8723]
   aii ui      [--addr 127.0.0.1:8723]       # serve + open browser (alias: web)
   aii tui
   aii doctor
+  aii compact [--no-vacuum] [--quiet]       # merge the full-text indexes and shrink the file
   aii cron    install|uninstall|status|run  # schedule background indexing
+  aii sync    [init|status|push|pull|purge] # E2E-encrypted sync via your own
+                                            # storage (S3 or a synced folder)
   aii version                                # print version and exit
 
 The database lives at $AII_DB or ~/.local/share/aii/aii.db.
@@ -100,6 +107,8 @@ func main() {
 		err = cmdShow(args)
 	case "stats":
 		err = cmdStats(args)
+	case "usage":
+		err = cmdUsage(args)
 	case "serve":
 		err = cmdServe(ctx, args)
 	case "ui", "web":
@@ -108,12 +117,16 @@ func main() {
 		err = cmdTUI(ctx, args)
 	case "doctor":
 		err = cmdDoctor()
+	case "compact":
+		err = cmdCompact(ctx, args)
 	case "related":
 		err = cmdRelated(args)
 	case "mcp":
 		err = cmdMCP(ctx, args)
 	case "cron":
 		err = cmdCron(args)
+	case "sync":
+		err = cmdSync(ctx, args)
 	case "version":
 		fmt.Println(aiiVersion)
 	case "help", "-h", "--help":
@@ -150,7 +163,13 @@ func cmdIndex(ctx context.Context, args []string) error {
 
 	// One indexer at a time. Cron + manual + background-spawned runs
 	// would otherwise contend on the single SQLite writer.
-	release, ok, otherPID := acquireIndexLock()
+	release, ok, otherPID, err := acquireIndexLock()
+	if err != nil {
+		// Not "someone else is indexing" — the lock itself could not be
+		// evaluated. Fail loudly, including under --quiet, so a
+		// scheduled run that can never index says why.
+		return fmt.Errorf("index lock: %w", err)
+	}
 	if !ok {
 		if !*quiet {
 			fmt.Printf("another indexer is running (pid %d); skipping\n", otherPID)
@@ -159,7 +178,15 @@ func cmdIndex(ctx context.Context, args []string) error {
 	}
 	defer release()
 
-	db, err := store.Open(store.DefaultPath())
+	// The scheduler appends every run's output to cron.log and never
+	// shortens it. Keep it inside its size cap before this run adds to
+	// it. Safe under the index lock: no other run is writing.
+	trimCronLog()
+
+	// OpenForIndex, not Open: the one-off rebuilds that scan every
+	// message belong to the process holding the index lock, where they
+	// cannot stall another writer. Query commands skip them.
+	db, err := store.OpenForIndex(store.DefaultPath())
 	if err != nil {
 		return err
 	}
@@ -180,23 +207,46 @@ func cmdIndex(ctx context.Context, args []string) error {
 		}
 	}
 
-	stats, err := indexer.Run(ctx, db, sources, indexer.Options{
+	stats, runErr := indexer.Run(ctx, db, sources, indexer.Options{
 		Full:    *full,
 		Verbose: *verbose,
 		Redact:  !*noRedact,
 	})
-	if err != nil {
-		return err
-	}
 	markIndexed()
 	if !*quiet {
-		fmt.Printf("indexed %d sessions, %d messages from %d sources in %s (%d errors)\n",
-			stats.SessionsTouch, stats.MessagesAdded, stats.Sources, stats.Duration.Truncate(time.Millisecond), stats.Errors)
+		fmt.Printf("indexed %d sessions, %d messages from %d sources in %s (%d errors, %d deferred)\n",
+			stats.SessionsTouch, stats.MessagesAdded, stats.Sources, stats.Duration.Truncate(time.Millisecond),
+			stats.Errors, stats.Deferred)
 	}
 
+	// A full run deletes and reinserts every message, and FTS5 keeps a
+	// deleted row's terms until a merge drops them, so without this the
+	// indexes would be left holding a second copy of the whole corpus.
+	// Merging here is safe: this process holds the index lock. It is
+	// also minutes of work on a large database, which is why it does
+	// not run on the incremental runs the scheduler makes every five
+	// minutes. A merge that fails is reported and does not fail the
+	// run, which indexed everything it was asked to.
+	if *full {
+		took, err := db.OptimizeFTS(ctx)
+		if err != nil {
+			log.Printf("merge full-text indexes: %v", err)
+		} else if !*quiet {
+			var total time.Duration
+			for _, d := range took {
+				total += d
+			}
+			fmt.Printf("merged the full-text indexes in %s; run `aii compact` to return the freed space to the filesystem\n",
+				total.Truncate(time.Millisecond))
+		}
+	}
+
+	// A reader can keep the log from being emptied. That costs disk
+	// space, not data, and the next run empties it, so an index run
+	// says so and still reports what it indexed.
 	if *verbose {
 		t := time.Now()
-		if _, err := db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+		if err := db.CheckpointTruncate(ctx); err != nil {
 			log.Printf("checkpoint: %v", err)
 		} else {
 			log.Printf("checkpoint: %s", time.Since(t).Truncate(time.Millisecond))
@@ -207,10 +257,12 @@ func cmdIndex(ctx context.Context, args []string) error {
 		} else {
 			log.Printf("analyze: %s", time.Since(t).Truncate(time.Millisecond))
 		}
-	} else {
-		db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+	} else if err := db.CheckpointTruncate(ctx); err != nil {
+		log.Printf("checkpoint: %v", err)
 	}
-	return nil
+	// Checkpoint first, then report: a run with deferred batches exits
+	// non-zero, and leaving the WAL unchecked would compound it.
+	return runErr
 }
 
 func selectSources(which string) ([]source.Source, error) {
@@ -1352,9 +1404,11 @@ func cmdHelpJSON() error {
 		Roles:           []string{"user", "assistant", "thinking", "tool"},
 		SinceFormats:    []string{"7d", "24h", "30m", "1w", "2026-01-01", "RFC3339"},
 		OutputModes:     []string{"pretty", "json", "ndjson"},
-		Env:             []string{"AII_DB", "AII_AGENT", "AII_ASK_CMD", "AII_AIDER_ROOTS", "NO_COLOR", "FORCE_COLOR"},
+		Env: []string{"AII_DB", "AII_AGENT", "AII_ASK_CMD", "AII_AIDER_ROOTS", "NO_COLOR", "FORCE_COLOR",
+			"AII_SYNC_PASSPHRASE", "AII_SYNC_S3_ACCESS_KEY_ID", "AII_SYNC_S3_SECRET_ACCESS_KEY"},
 		Commands: []cmdInfo{
 			{"index", "Scan agent directories and update the FTS index", "aii index [--source all|cc|codex|cursor|pi|opencode|gemini|copilot|aider|cline|roo] [--full] [--verbose] [--no-redact] [--redact-sources]", []flagInfo{
+				{"--full", "", "wipe index state and reindex every transcript, then merge the full-text indexes so they do not keep the text the reindex replaced; run `aii compact` afterwards to return that space to the filesystem"},
 				{"--no-redact", "", "disable the default pass that scrubs API keys, tokens, and PEM blocks from indexed content"},
 				{"--redact-sources", "", "also rewrite the original JSONL transcripts in place with redacted content (destructive; JSONL sources only)"},
 			}},
@@ -1385,11 +1439,33 @@ func cmdHelpJSON() error {
 			{"ask", "Retrieve top-k transcripts and pipe a grounded prompt into an LLM CLI", "aii ask <question> [--k 6] [--context 2] [--cmd \"claude -p\"] [--dry-run] [--show-sources]", nil},
 			{"related", "Find sessions covering similar ground to the given uid", "aii related <uid> [--limit 10] [--agent ..] [--since ..]", nil},
 			{"stats", "Row counts by agent + latest session timestamp", "aii stats", nil},
+			{"usage", "Token usage (input, output, cache write, cache read) recorded at index time, grouped by day, month, model, agent, workspace, or session. Usage stays in the index after the agent deletes its transcript.", "aii usage [--since ..] [--until ..] [--agent ..] [--workspace ..] [--by day|month|model|agent|workspace|session[,..]] [--limit N] [--json|--ndjson|--pretty | --format pretty|json|ndjson]", []flagInfo{
+				{"--since", "", "first day or time to include (30d, 2026-01-01); a bare date is local midnight"},
+				{"--until", "", "last day to include (a bare date includes that whole local day) or an exclusive time"},
+				{"--by", "day", "comma-separated grouping keys: day, month, model, agent, workspace, session (days and months are local time)"},
+				{"--limit", "0", "max rows (0 = all); with a non-time grouping, rows are sorted by total tokens, largest first"},
+				{"--format", "", "pretty|json|ndjson — alternative spelling of --pretty/--json/--ndjson"},
+			}},
 			{"doctor", "Print DB path, source paths, and per-agent counts", "aii doctor", nil},
+			{"compact", "Merge the full-text indexes and rewrite the database without the pages that merge frees. Takes the index lock and can run for minutes on a large database; VACUUM can also need up to twice the size of the database in free disk space, part of it in the temporary directory, which may be on another volume.", "aii compact [--no-vacuum] [--quiet]", []flagInfo{
+				{"--no-vacuum", "", "merge the full-text indexes but skip the rewrite, leaving the freed pages inside the file for later writes to reuse"},
+				{"--quiet", "", "suppress the per-step lines"},
+			}},
 			{"serve", "HTTP UI bound to localhost", "aii serve [--addr 127.0.0.1:8723]", nil},
 			{"ui", "Serve + open browser (alias: web)", "aii ui [--addr 127.0.0.1:8723]", nil},
 			{"tui", "Two-pane bubbletea search UI", "aii tui", nil},
 			{"mcp", "Run as an MCP server over stdio — callable as a tool from coding agents", "aii mcp", nil},
+			{"sync", "End-to-end encrypted sync of indexed sessions across machines, via S3-compatible storage or a synced folder you control", "aii sync [init --remote <s3://bucket[/prefix]|/abs/dir> | status [--json] | push | pull | purge <ref>]", []flagInfo{
+				{"--remote", "", "init: s3://bucket[/prefix] or an absolute directory path (Dropbox/Syncthing/NFS)"},
+				{"--endpoint", "", "init: S3 endpoint override for R2/B2/MinIO"},
+				{"--region", "us-east-1", "init: S3 region ('auto' for R2)"},
+				{"--path-style", "", "init: force path-style S3 addressing (default when --endpoint is set)"},
+				{"--rebind", "", "init: re-pin the repo id / key fingerprint after an intentional repo change"},
+				{"--dry-run", "", "push/pull: show what would transfer without changing anything"},
+				{"--recheck", "", "push: recompute every session's chain instead of trusting cached state"},
+				{"--local", "", "purge: also delete the session from this machine's index"},
+				{"--yes", "", "purge: skip the confirmation prompt"},
+			}},
 			{"version", "Print the aii version and exit", "aii version", nil},
 		},
 	}
@@ -1551,6 +1627,21 @@ func cmdDoctor() error {
 	} else {
 		fmt.Println("  cron: not installed — run `aii cron install` for automatic updates")
 	}
+
+	fmt.Println("Sync:")
+	if cfg, err := cloudsync.LoadConfig(dataDir()); err == nil {
+		fmt.Printf("  remote: %s\n", cfg.Describe())
+		fmt.Printf("  repo:   %s\n", cfg.RepoID)
+		if info, err := os.Stat(syncStampPath()); err == nil {
+			fmt.Printf("  last synced %s ago\n", humanDuration(time.Since(info.ModTime())))
+		} else {
+			fmt.Println("  never synced — run `aii sync`")
+		}
+	} else if errors.Is(err, cloudsync.ErrNotConfigured) {
+		fmt.Println("  not configured — run `aii sync init` to sync across machines")
+	} else {
+		fmt.Printf("  config error: %v\n", err)
+	}
 	return nil
 }
 
@@ -1680,7 +1771,12 @@ func reorderFlags(in []string) []string {
 		"--no-redact": true, "-no-redact": true, "--redact-sources": true, "-redact-sources": true,
 		"--quiet": true, "-quiet": true,
 		"--ended-mid-task": true, "-ended-mid-task": true,
-		"--include-active": true, "-include-active": true}
+		"--include-active": true, "-include-active": true,
+		"--path-style": true, "-path-style": true,
+		"--rebind": true, "-rebind": true,
+		"--recheck": true, "-recheck": true,
+		"--local": true, "-local": true,
+		"--yes": true, "-yes": true}
 	var flags, rest []string
 	for i := 0; i < len(in); i++ {
 		a := in[i]

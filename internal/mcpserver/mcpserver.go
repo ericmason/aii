@@ -32,9 +32,23 @@ func Serve(ctx context.Context, db *store.DB, version string) error {
 	return server.ServeStdio(s)
 }
 
+// readOnlyTool builds a tool that only reads the local index. mcp-go's
+// NewTool defaults to readOnlyHint false and destructiveHint true, which
+// makes MCP clients ask the user to approve every call, so each aii tool
+// sets the hints explicitly.
+func readOnlyTool(name string, opts ...mcp.ToolOption) mcp.Tool {
+	opts = append(opts,
+		mcp.WithReadOnlyHintAnnotation(true),
+		mcp.WithDestructiveHintAnnotation(false),
+		mcp.WithIdempotentHintAnnotation(true),
+		mcp.WithOpenWorldHintAnnotation(false),
+	)
+	return mcp.NewTool(name, opts...)
+}
+
 func registerTools(s *server.MCPServer, db *store.DB) {
 	s.AddTool(
-		mcp.NewTool("search",
+		readOnlyTool("search",
 			mcp.WithDescription(
 				"Hybrid full-text search over every AI coding-agent transcript "+
 					"indexed locally (Claude Code, Codex, Cursor, pi, opencode, Gemini CLI, GitHub Copilot Chat, "+
@@ -71,7 +85,7 @@ func registerTools(s *server.MCPServer, db *store.DB) {
 	)
 
 	s.AddTool(
-		mcp.NewTool("get_session",
+		readOnlyTool("get_session",
 			mcp.WithDescription(
 				"Fetch messages from one session. Accepts a full or short uid, "+
 					"OR a cite token like cc/a1b2c3d4:42 (the agent prefix is "+
@@ -103,7 +117,7 @@ func registerTools(s *server.MCPServer, db *store.DB) {
 	)
 
 	s.AddTool(
-		mcp.NewTool("related",
+		readOnlyTool("related",
 			mcp.WithDescription(
 				"Find sessions covering similar ground to a given session. "+
 					"Uses the source session's title (or first substantive user "+
@@ -125,7 +139,7 @@ func registerTools(s *server.MCPServer, db *store.DB) {
 	)
 
 	s.AddTool(
-		mcp.NewTool("list_sessions",
+		readOnlyTool("list_sessions",
 			mcp.WithDescription(
 				"Browse sessions by metadata — no full-text query needed. "+
 					"Use this when the user asks 'what was I working on last "+
@@ -158,7 +172,7 @@ func registerTools(s *server.MCPServer, db *store.DB) {
 	)
 
 	s.AddTool(
-		mcp.NewTool("stats",
+		readOnlyTool("stats",
 			mcp.WithDescription(
 				"Return per-agent row counts and the latest session timestamp. "+
 					"Useful for sanity-checking that the index is populated "+

@@ -10,10 +10,139 @@ called out under **Changed** when they happen.
 
 ### Added
 - Claude Code sessions take their title from Claude Code's own
-  `ai-title` (e.g. "Tab size reduction") when the transcript has one.
-  Otherwise the title is the first typed prompt, with a slash-command
-  invocation used only when there is nothing else. `--role system`
-  filters to harness-injected text.
+  `ai-title` (for example, "Tab size reduction") when the transcript
+  has one. Otherwise the title is the first line of the first prompt
+  you typed; a slash command or `!` shell command is the title only
+  when the session has no other prompt.
+- `--role system` for `aii search` and `aii show`, and `role=system`
+  in MCP `search` and `get_session`, return text an agent's harness
+  wrote on your behalf. For Claude Code that is skill bodies, local
+  command output and caveats, background task notifications,
+  interruption notices, image metadata, messages from other agent
+  sessions, and the summary that continues a compacted conversation.
+- **End-to-end encrypted cloud sync** (`aii sync`) — replicate your
+  indexed sessions across machines through storage you control: an
+  S3-compatible bucket (AWS, Cloudflare R2, Backblaze B2, MinIO — no
+  AWS SDK, SigV4 on the stdlib) or any synced folder (Dropbox, iCloud
+  Drive, Syncthing, NFS). Everything is encrypted (age) and
+  authenticated (HMAC, verified before decryption) on your machine; the
+  provider sees only sizes, timing, and pseudonymous names. One
+  passphrase joins new machines (`aii sync init --remote …`); syncs run
+  unattended after that. Sessions travel as immutable versioned
+  bundles with hash-chain prefix checking, so concurrent pushes can't
+  clobber each other, divergent histories supersede rather than
+  interleave, and cite tokens stay stable across machines. Includes
+  `aii sync status [--json]`, `push`/`pull [--dry-run]`, and
+  `aii sync purge <session> [--local]` to delete a session from the
+  remote and stop future pushes. Pulled content re-passes redaction, so
+  a `--no-redact` machine can't seed secrets into the others.
+- `aii cron install --sync` — run `aii sync --quiet` after each
+  scheduled background index, on all three platform schedulers.
+- `aii doctor` now reports sync configuration and last-sync freshness.
+
+### Changed
+- The README's "zero network" promise is now "local-first": indexing,
+  search, and MCP still work fully offline and nothing leaves your
+  machine unless you explicitly enable `aii sync` (or `aii ask`).
+
+### Fixed
+- `aii search --role user` on Claude Code sessions no longer returns
+  tool output and text Claude Code wrote on your behalf. Tool results
+  are now role `tool`, as they already were for Codex, pi, Cline,
+  Aider, and Gemini CLI, and injected text is role `system`. Session
+  titles no longer start with `[tool_result …]`,
+  `<local-command-caveat>`, or a skill body. The next `aii index` fixes
+  rows already in the database, including sessions whose transcript
+  Claude Code has since deleted, without growing the full-text
+  indexes; it skips the fix and tries again on the following run if
+  another process is writing to the database. Two kinds of stored rows
+  stay role `user` until `aii index --source claude_code --full`
+  reparses them, and only while the transcript still exists: a message
+  that mixed typed text with tool output, and injected text that
+  carries none of the prefixes listed in the source.
+- MCP clients no longer treat aii's tools (`search`, `get_session`,
+  `related`, `list_sessions`, `stats`) as destructive, so clients that
+  honor MCP read-only hints stop asking for your approval before each
+  call. `aii mcp` now marks every
+  tool as read-only, non-destructive, and idempotent, and as reading
+  only the local index.
+
+## [0.6.3] - 2026-11-10
+
+### Added
+- `aii compact` merges both full-text indexes and rewrites the
+  database without the pages that merge frees. On a 12.7 GiB database
+  left by two full reindexes it returned 3.8 GiB in about fifteen
+  minutes. Run it once on a database that is already oversized. It
+  takes the index lock, so it will not stall a scheduled index run,
+  and it refuses to start while an indexer holds the lock. `VACUUM`
+  can need up to twice the size of the database in free disk space,
+  part of it in the temporary directory, which may be on another
+  volume; pass `--no-vacuum` to merge the indexes and leave the freed
+  pages inside the file for later writes to reuse. If another aii
+  process is reading the database, the write-ahead log cannot be
+  emptied: `aii compact` says so and exits non-zero, and `aii index`
+  logs it and still reports what it indexed.
+
+### Fixed
+- `aii index --full` no longer leaves the database holding a second
+  copy of every message. A full reindex deletes and reinserts the
+  whole corpus, and FTS5 answers a delete by appending a marker rather
+  than erasing terms, so the replaced text stayed on disk and the
+  indexes kept growing — a corpus that grew 5% over two full runs
+  pushed the trigram index from 5.2 GB to 9.1 GB. A full run now
+  merges both indexes before it finishes, which takes a few minutes on
+  a large database and runs while the index lock is held. Incremental
+  runs are unchanged.
+
+## [0.6.2] - 2026-11-10
+
+### Fixed
+- `aii index` no longer loses sessions when another aii command is
+  running. A query command used to rebuild the trigram index and the
+  search covering index on open, which reads every message and holds
+  SQLite's write lock for minutes on a large database; every batch the
+  index run tried to write in that window failed with `database is
+  locked (SQLITE_BUSY)`, was logged, and was dropped. Those rebuilds
+  now belong to `aii index`, which runs them while it holds the index
+  lock.
+- The check for a stale trigram index no longer fires spuriously. It
+  compared two counts read in separate statements, so a concurrent
+  writer inserting between them made a current index look empty and
+  triggered a full rebuild.
+- A batch `aii index` cannot write is retried, and then recorded
+  instead of dropped: the file is marked so the next run reads it from
+  the start, even though its size and modification time have not
+  changed. Before, the next incremental run skipped the file as
+  unchanged and its messages and token usage were never indexed.
+- Each batch is now written in one transaction. A batch that failed
+  partway through used to leave the sessions it had already deleted
+  gone, along with the file's index state.
+- `aii index` exits non-zero and names the files when it cannot write
+  a batch, and its summary line reports how many batches were deferred.
+- A deferred batch now marks the file its parser reads back, so Aider
+  sessions and migrated Gemini CLI and GitHub Copilot sessions recover
+  on the next run. Aider files one batch per chat inside a history
+  file, and Gemini and Copilot file one for a session's previous path
+  when the session moves from `.json` to `.jsonl`; a mark on those keys
+  was read by nobody, so an Aider chat stayed missing and a migrated
+  session kept serving its old messages.
+- An `aii index` run no longer fails when the trigram index needs a
+  rebuild and another process holds the write lock. The rebuild is
+  skipped, as the search covering index already was, and a later run
+  does it.
+
+## [0.6.1] - 2026-11-10
+
+### Fixed
+- Two indexers can no longer run at once. The index lock is now an exclusive advisory lock (`flock` on macOS and Linux, `LockFileEx` on Windows) held on `~/.local/share/aii/.index.lock` for the life of the run, so the operating system releases it when an indexer exits or is killed. Before, each run wrote its PID to the lock file and deleted the file when the owning PID looked dead, so two runs that started together could both delete it, both claim the lock, and both trim `cron.log`, losing log lines. `aii cron status` still reports the holder's PID, now read from the file for display only. **Let a running `aii index` finish before you upgrade**, because an indexer started by 0.6.0 or earlier takes no advisory lock. For this release the new binary also stands aside while the lock file names any other running process, so the two never index together; `aii cron status` reports that indexer the same way.
+- `aii index` now fails with a message instead of skipping silently when it cannot tell whether another indexer is running. A lock file it cannot create, or a filesystem whose locks do not work (some network and FUSE mounts), used to read as "another indexer is running", which `--quiet` hid and which exited 0 — so scheduled indexing could stop for good without a word. `aii cron status` reports that state as `Lock:  unknown` rather than free.
+- `aii cron install` run with `AII_DB` set now schedules a job that indexes that database. The LaunchAgent passes `AII_DB` to the job in `EnvironmentVariables`, the crontab line sets it before the command, and the Windows Task Scheduler action sets it through `cmd /c set`. Before, the schedule logged to the `cron.log` beside your `AII_DB` database but indexed the default `~/.local/share/aii/aii.db`, and trimmed the wrong log. A relative `AII_DB` is resolved at install time, because launchd runs the job from `/` and cron from your home directory. On Windows, a database path containing `%` is refused with an explanation, since `cmd` would expand it, and a scheduled command too long for Task Scheduler's 262-character limit is refused instead of being truncated into a task that cannot run. Installs on the default database are unchanged. Reinstall with `aii cron install` to pick up the fix.
+- The crontab line `aii cron install` writes now survives a space, an apostrophe, or a `%` anywhere in the paths it names — the binary's, the log's, or the database's. Before, only an unusual character in the binary's own path was enough to produce a line that cron ran as the wrong command or not at all.
+
+## [0.6.0] - 2026-11-10
+
+### Added
 - One-line install script for macOS and Linux — no Go toolchain
   required: `curl -fsSL
   https://raw.githubusercontent.com/ericmason/aii/main/scripts/install.sh
@@ -30,6 +159,7 @@ called out under **Changed** when they happen.
 - Aider chats are now indexed. aii reads `.aider.chat.history.md` from every workspace already in the index and its git root, plus any directories you list in the new `AII_AIDER_ROOTS` variable (a root that is your home directory skips `Library`, `AppData`, and media folders). Each `# aider chat started at` run becomes its own session. Filter with `--source aider` / `--agent aider`; cite tokens use `aid/`.
 - Cline tasks are now indexed, from the VS Code extension (`globalStorage/saoudrizwan.claude-dev`, including VS Code Insiders, VSCodium, Cursor, and VS Code Server) and from the Cline CLI (`~/.cline/data`, honoring `CLINE_DATA_DIR` and `CLINE_DIR`). Filter with `--source cline` / `--agent cline`; cite tokens use `cln/`.
 - Roo Code tasks are now indexed, from the VS Code extension (`globalStorage/rooveterinaryinc.roo-cline`) and the Roo CLI (`~/.vscode-mock/global-storage`). Filter with `--source roo` / `--agent roo`; cite tokens use `roo/`.
+- `aii usage` reports token usage (input, output, cache write, cache read) from Claude Code and Codex transcripts, grouped with `--by day|month|model|agent|workspace|session` and filtered with `--since`, `--until`, `--agent`, and `--workspace`. `aii index` records usage as it reads transcripts and keeps it after the agent deletes them, so you keep usage history beyond Claude Code's 30-day transcript retention. Each Claude Code response counts once even though its transcript repeats it, and subagent usage counts toward the session that started the subagent. Run `aii index --full` once to record usage from transcripts already indexed. `aii help --json`, the README, and the aii skill describe the command.
 
 ### Changed
 - README install instructions now lead with the one-line installer and
@@ -39,15 +169,25 @@ called out under **Changed** when they happen.
 - `aii index --redact-sources` prints a note and skips pi, opencode, Gemini CLI, Copilot Chat, Aider, Cline, and Roo Code, because aii does not rewrite those agents' files.
 
 ### Fixed
-- Claude Code tool output is now indexed under role `tool` instead of
-  `user`, matching Codex, pi, Cline, Aider and Gemini, and text Claude
-  Code injects on the user's behalf (`isMeta` lines: skill bodies,
-  `/command` caveats, messages from other agents) under role `system`.
-  `--role user` (and MCP `role=user`) now returns only what the user
-  typed, and session titles no longer start with `[tool_result …]` or
-  `<local-command-caveat>`. Existing databases are fixed in place the
-  first time the new version opens them — including sessions whose
-  transcript Claude Code has since deleted, which a reindex can't reach.
+- A forked Codex session (one started with `forked_from_id`, such as a Codex subagent) is now indexed as its own session. Before, its messages were added to the parent session, because the rollout repeats the parent's `session_meta` record. The next time aii reads a forked rollout that grew, it moves the fork's messages to the fork's own session; run `aii index --source codex --full` to split every session indexed before this fix.
+- The scheduler's log, `~/.local/share/aii/cron.log`, no longer grows
+  without bound. Two changes keep it small. Every `aii index` run first
+  trims the log to its last 1 MiB once it passes 8 MiB, leaving a
+  marker line where the older entries were; `aii cron status` now shows
+  the log's path and current size. And indexing Cursor no longer writes
+  a line per composer it skips: a scan that walked past thousands of
+  empty Cursor records wrote thousands of
+  `parse composerData: empty value` lines every five minutes, forever.
+  Those per-item lines, and the one for a Cursor workspace database
+  Cursor created and never filled in, now appear only under
+  `aii index --verbose`. Only those two expected cases went quiet: a
+  composer record aii cannot decode, and a workspace database that is
+  locked, unreadable, or holding content aii cannot decode, are still
+  reported on every run. The summary line now reads
+  `cursor: composers seen=… emitted=… skipped=… parse_errors=…`, its
+  `skipped` count includes the records it could not parse, and
+  `parse_errors` counts the ones that failed for a reason worth
+  looking at.
 - `aii search` no longer fails with `fts5: syntax error near "*"` when
   the query contains an uppercase `AND`, `OR`, or `NOT`. These words
   now work as boolean operators between terms, so
@@ -198,7 +338,11 @@ called out under **Changed** when they happen.
   `aii serve` / MCP server over stdio.
 - CI workflow and `scripts/release.sh` for tagging releases.
 
-[Unreleased]: https://github.com/ericmason/aii/compare/v0.5.1...HEAD
+[Unreleased]: https://github.com/ericmason/aii/compare/v0.6.3...HEAD
+[0.6.3]: https://github.com/ericmason/aii/compare/v0.6.2...v0.6.3
+[0.6.2]: https://github.com/ericmason/aii/compare/v0.6.1...v0.6.2
+[0.6.1]: https://github.com/ericmason/aii/compare/v0.6.0...v0.6.1
+[0.6.0]: https://github.com/ericmason/aii/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/ericmason/aii/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/ericmason/aii/compare/v0.4.2...v0.5.0
 [0.4.2]: https://github.com/ericmason/aii/compare/v0.4.1...v0.4.2
