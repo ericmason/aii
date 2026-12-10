@@ -9,6 +9,19 @@ called out under **Changed** when they happen.
 ## [Unreleased]
 
 ### Added
+- Claude Code sessions take their title from Claude Code's own
+  `ai-title` (for example, "Tab size reduction") when the transcript
+  has one. Otherwise the title is the first line of the first prompt
+  you typed; a slash command or `!` shell command is the title only
+  when the session has no other prompt, and a session indexed while it
+  had only a command gets your first typed prompt as its title once
+  `aii index` reads one.
+- `--role system` for `aii search` and `aii show`, and `role=system`
+  in MCP `search` and `get_session`, return text an agent's harness
+  wrote on your behalf. For Claude Code that is skill bodies, local
+  command output and caveats, background task notifications,
+  interruption notices, image metadata, messages from other agent
+  sessions, and the summary that continues a compacted conversation.
 - **End-to-end encrypted cloud sync** (`aii sync`) — replicate your
   indexed sessions across machines through storage you control: an
   S3-compatible bucket (AWS, Cloudflare R2, Backblaze B2, MinIO — no
@@ -35,6 +48,29 @@ called out under **Changed** when they happen.
   machine unless you explicitly enable `aii sync` (or `aii ask`).
 
 ### Fixed
+- `aii search --role user` on Claude Code sessions no longer returns
+  tool output and text Claude Code wrote on your behalf. Tool results
+  are now role `tool`, as they already were for Codex, pi, Cline,
+  Aider, and Gemini CLI, and injected text is role `system`. Session
+  titles no longer start with `[tool_result …]`,
+  `<local-command-caveat>`, or a skill body. The next `aii index` fixes
+  rows already in the database, including sessions whose transcript
+  Claude Code has since deleted, without growing the full-text
+  indexes; it skips the fix and tries again on the following run if
+  another process is writing to the database. With `aii sync`, each
+  machine relabels roles only in the sessions it indexed from its own
+  transcripts, on its next `aii index`, and leaves the roles in copies
+  pulled from other machines alone; it fixes the titles of both. Its
+  next `aii sync` uploads the relabeled sessions under a newer
+  version, and other machines replace their copies when they pull it.
+  A copy whose owning machine hasn't run this version yet keeps the
+  old roles. When two machines index the same transcript, the one
+  with more messages keeps them when the other pushes its relabeled
+  copy first, and uploads them on its next `aii sync`. Two kinds of stored rows
+  stay role `user` until `aii index --source cc --full`
+  reparses them, and only while the transcript still exists: a message
+  that mixed typed text with tool output, and injected text that
+  carries none of the prefixes listed in the source.
 - MCP clients no longer treat aii's tools (`search`, `get_session`,
   `related`, `list_sessions`, `stats`) as destructive, so clients that
   honor MCP read-only hints stop asking for your approval before each

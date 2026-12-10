@@ -305,7 +305,7 @@ func cmdSearch(args []string) error {
 	fs := flag.NewFlagSet("search", flag.ExitOnError)
 	agent := fs.String("agent", "", "cc|codex|cursor|pi|opencode|gemini|copilot|aider|cline|roo")
 	workspace := fs.String("workspace", "", "exact workspace path")
-	role := fs.String("role", "", "user|assistant|tool|thinking")
+	role := fs.String("role", "", "user|assistant|tool|thinking|system")
 	since := fs.String("since", "", "7d | 2026-01-01")
 	limit := fs.Int("limit", 20, "max results")
 	offset := fs.Int("offset", 0, "skip this many results before returning (pagination)")
@@ -556,6 +556,8 @@ func normalizeRole(r string) string {
 		return "thinking"
 	case "tool":
 		return "tool"
+	case "system", "sys":
+		return "system"
 	}
 	return r
 }
@@ -908,7 +910,7 @@ func cmdShow(args []string) error {
 	span := fs.Int("span", 3, "messages of context to show on each side of --around")
 	from := fs.Int("from", -1, "first ordinal to include (inclusive)")
 	to := fs.Int("to", -1, "last ordinal to include (inclusive)")
-	role := fs.String("role", "", "user|assistant|tool|thinking — keep only messages with this role")
+	role := fs.String("role", "", "user|assistant|tool|thinking|system — keep only messages with this role")
 	maxMsgChars := fs.Int("max-msg-chars", 0, "truncate each message's content to this many chars (0 = no cap)")
 	maxBytes := fs.Int("max-bytes", 0, "soft cap on total output bytes (0 = no cap)")
 	fs.Parse(reorderFlags(args))
@@ -1399,7 +1401,7 @@ func cmdHelpJSON() error {
 		CiteTokenFormat: "<agent_code>/<short_uid>:<ordinal>",
 		CiteTokenExpr:   `^(cc|cdx|cur|pi|oc|gem|cop|aid|cln|roo)/[0-9A-Za-z_-]{8,}:\d+$`,
 		AgentCodes:      []string{"cc", "cdx", "cur", "pi", "oc", "gem", "cop", "aid", "cln", "roo"},
-		Roles:           []string{"user", "assistant", "thinking", "tool"},
+		Roles:           []string{"user", "assistant", "thinking", "tool", "system"},
 		SinceFormats:    []string{"7d", "24h", "30m", "1w", "2026-01-01", "RFC3339"},
 		OutputModes:     []string{"pretty", "json", "ndjson"},
 		Env: []string{"AII_DB", "AII_AGENT", "AII_ASK_CMD", "AII_AIDER_ROOTS", "NO_COLOR", "FORCE_COLOR",
@@ -1411,7 +1413,7 @@ func cmdHelpJSON() error {
 				{"--redact-sources", "", "also rewrite the original JSONL transcripts in place with redacted content (destructive; JSONL sources only)"},
 			}},
 			{"search", "Hybrid (porter + trigram) full-text search over all transcripts", "aii search <query> [--agent ..] [--workspace ..] [--role ..] [--since ..] [--limit 20] [--offset 0] [--json|--ndjson|--pretty | --format pretty|json|ndjson] [--max-bytes N]", []flagInfo{
-				{"--role", "", "filter messages by speaker role (user|assistant|tool|thinking)"},
+				{"--role", "", "filter messages by speaker role (user|assistant|tool|thinking|system)"},
 				{"--offset", "0", "skip N results — use with --limit for pagination"},
 				{"--ndjson", "", "stream one JSON object per excerpt — default when stdout is piped"},
 				{"--format", "", "pretty|json|ndjson — alternative spelling of --pretty/--json/--ndjson"},
@@ -1430,6 +1432,7 @@ func cmdHelpJSON() error {
 				{"--include-active", "", "with --last --workspace, don't skip sessions whose transcript was touched in the last 30s — by default they're skipped so a fresh agent picking up doesn't see its own in-flight session"},
 				{"--around", "", "anchor on an ordinal and include ±span around it"},
 				{"--from/--to", "", "inclusive ordinal range"},
+				{"--role", "", "keep only messages with this speaker role (user|assistant|tool|thinking|system)"},
 				{"--format", "md", "md for humans, ndjson for agents (one message per line)"},
 				{"--ndjson", "", "alias for --format ndjson — matches the search/sessions flag"},
 				{"--pretty", "", "alias for --format md"},

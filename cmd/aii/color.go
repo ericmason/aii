@@ -111,6 +111,8 @@ func cRole(role string) string {
 		return sgr(label, "92") // bright green
 	case "tool":
 		return sgr(label, "93") // bright yellow
+	case "system":
+		return sgr(label, "96") // bright cyan
 	}
 	return sgr(label, "37")
 }

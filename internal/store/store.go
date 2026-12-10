@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -128,6 +129,12 @@ func open(path string, rebuild bool) (*DB, error) {
 	}
 
 	if rebuild {
+		// A failed data migration leaves the rows as they were, which
+		// every command can still read, so it must not fail the open.
+		// The next index run tries again.
+		if err := runDataMigrations(db); err != nil {
+			log.Printf("aii: data migration failed, will retry on the next index run: %v", err)
+		}
 		if err := ensureSearchIndex(db); err != nil {
 			db.Close()
 			return nil, fmt.Errorf("create search index: %w", err)

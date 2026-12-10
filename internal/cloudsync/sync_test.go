@@ -45,19 +45,22 @@ func newTestRepo(t *testing.T) *testRepo {
 // machine is one synced host: its own DB plus an engine bound to the
 // shared repo.
 type machine struct {
-	db  *store.DB
-	eng *Engine
+	db   *store.DB
+	eng  *Engine
+	path string
 }
 
 func newMachine(t *testing.T, repo *testRepo) *machine {
 	t.Helper()
-	db, err := store.Open(filepath.Join(t.TempDir(), "aii.db"))
+	path := filepath.Join(t.TempDir(), "aii.db")
+	db, err := store.Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.Close() })
 	return &machine{
-		db: db,
+		db:   db,
+		path: path,
 		eng: &Engine{
 			DB: db, Remote: repo.dir, Keys: repo.keys,
 			Config: &Config{Version: 1, RemoteType: "dir", RepoID: repo.repoID, Fingerprint: repo.keys.Fingerprint},
