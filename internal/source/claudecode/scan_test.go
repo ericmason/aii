@@ -147,3 +147,62 @@ func TestIncrementalRunsKeepFirstTitle(t *testing.T) {
 		t.Fatalf("after run 3 title = %q, want %q", got, "real title")
 	}
 }
+
+// TestIncrementalRunsAndAITitle covers the title rules across
+// incremental runs: a later turn never replaces a stored ai-title, and
+// a newer ai-title always replaces the stored title.
+func TestIncrementalRunsAndAITitle(t *testing.T) {
+	root := t.TempDir()
+	proj := filepath.Join(root, "proj")
+	if err := os.MkdirAll(proj, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(proj, "s1.jsonl")
+
+	db, err := store.OpenForIndex(filepath.Join(t.TempDir(), "aii.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	src := []source.Source{&claudecode.Source{Root: root}}
+	run := func() {
+		t.Helper()
+		if _, err := indexer.Run(context.Background(), db, src, indexer.Options{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	title := func() string {
+		t.Helper()
+		s, err := db.SessionByUID("claude_code", "s1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s == nil {
+			return ""
+		}
+		return s.Title
+	}
+	aiTitle := func(text string) string {
+		return fmt.Sprintf(`{"type":"ai-title","aiTitle":%q,"sessionId":"s1"}`, text)
+	}
+
+	appendLine(t, path, userRecord("first prompt"))
+	appendLine(t, path, aiTitle("Tab size reduction"))
+	run()
+	if got := title(); got != "Tab size reduction" {
+		t.Fatalf("after run 1 title = %q, want the ai-title", got)
+	}
+
+	appendLine(t, path, userRecord("a later turn"))
+	run()
+	if got := title(); got != "Tab size reduction" {
+		t.Fatalf("after run 2 title = %q, want the stored ai-title kept", got)
+	}
+
+	appendLine(t, path, aiTitle("Tab size and indent fixes"))
+	run()
+	if got := title(); got != "Tab size and indent fixes" {
+		t.Fatalf("after run 3 title = %q, want the newer ai-title", got)
+	}
+}

@@ -1432,6 +1432,7 @@ func cmdHelpJSON() error {
 				{"--include-active", "", "with --last --workspace, don't skip sessions whose transcript was touched in the last 30s — by default they're skipped so a fresh agent picking up doesn't see its own in-flight session"},
 				{"--around", "", "anchor on an ordinal and include ±span around it"},
 				{"--from/--to", "", "inclusive ordinal range"},
+				{"--role", "", "keep only messages with this speaker role (user|assistant|tool|thinking|system)"},
 				{"--format", "md", "md for humans, ndjson for agents (one message per line)"},
 				{"--ndjson", "", "alias for --format ndjson — matches the search/sessions flag"},
 				{"--pretty", "", "alias for --format md"},

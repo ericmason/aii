@@ -102,7 +102,15 @@ If you need more context after truncation, make a second call with
 `role=user` returns **only what the user typed** — extremely
 high-signal when you're trying to reconstruct "what was I trying to
 do?" as opposed to "what did the previous agent say?". `role=assistant`
-is useful for "what solution was proposed."
+is useful for "what solution was proposed." `role=tool` is tool output,
+and `role=system` is text the agent's harness wrote on the user's
+behalf (for Claude Code: skill bodies, local command output, task
+notifications, messages from other agent sessions).
+
+A source parser must not store harness-injected text or tool output as
+role `user`. For Claude Code, the prefixes that mark injected text are
+in `store.ClaudeCodeInjectedPrefixes`, which the parser and the data
+migration in `internal/store/datamigrate.go` both read.
 
 ### Query idioms that work
 

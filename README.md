@@ -154,7 +154,7 @@ your workflow has a proprietary token shape.
 ### `aii search` — hybrid full-text search
 
 ```
-aii search <query> [--agent cc|codex|cursor|pi|opencode|gemini|copilot|aider|cline|roo] [--workspace DIR] [--role user|assistant|tool|thinking]
+aii search <query> [--agent cc|codex|cursor|pi|opencode|gemini|copilot|aider|cline|roo] [--workspace DIR] [--role user|assistant|tool|thinking|system]
                    [--since 7d|2026-01-01] [--limit 20] [--offset 0]
                    [--pretty|--ndjson|--json] [--agent-mode] [--max-bytes N]
 ```

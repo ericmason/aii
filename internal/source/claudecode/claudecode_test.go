@@ -183,12 +183,12 @@ func TestAITitleWins(t *testing.T) {
 		`{"type":"ai-title","aiTitle":"Early guess","sessionId":"s1"}` + "\n" +
 		`{"type":"ai-title","aiTitle":"Back to aii","sessionId":"s1"}` + "\n"
 
-	sess, _, _, aiTitle, err := parseDeltaTitle(context.Background(), strings.NewReader(data), 0, int64(len(data)))
+	dl, err := parse(context.Background(), strings.NewReader(data), 0, int64(len(data)), "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sess.Title != "Back to aii" || !aiTitle {
-		t.Errorf("title = %q (ai=%v), want the latest ai-title", sess.Title, aiTitle)
+	if dl.sess.Title != "Back to aii" || !dl.aiTitle {
+		t.Errorf("title = %q (ai=%v), want the latest ai-title", dl.sess.Title, dl.aiTitle)
 	}
 }
 
@@ -207,11 +207,53 @@ func TestAITitleFromOtherSessionIgnored(t *testing.T) {
 	data := userLine("s1", "hello") +
 		`{"type":"ai-title","aiTitle":"Mine","sessionId":"s1"}` + "\n" +
 		`{"type":"ai-title","aiTitle":"Not mine","sessionId":"s2"}` + "\n"
-	sess, _, _, ai, err := parseDeltaTitle(context.Background(), strings.NewReader(data), 0, int64(len(data)))
+	dl, err := parse(context.Background(), strings.NewReader(data), 0, int64(len(data)), "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if sess.Title != "Mine" || !ai {
-		t.Errorf("title = %q, want this session's own ai-title", sess.Title)
+	if dl.sess.Title != "Mine" || !dl.aiTitle {
+		t.Errorf("title = %q, want this session's own ai-title", dl.sess.Title)
+	}
+}
+
+// Text Claude Code writes on a user line without isMeta (command output,
+// interruption notices, task notifications, agent messages, the
+// compaction summary) is role "system", never a title, and never
+// returned by role=user. A "!" shell command is a title only as a last
+// resort, like a slash command.
+func TestInjectedTextWithoutIsMetaIsSystemRole(t *testing.T) {
+	compact := `{"type":"user","isCompactSummary":true,"sessionId":"s1","cwd":"/w","timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":"Summary of the earlier conversation"}}` + "\n"
+	data := userLine("s1", "<local-command-stdout>Set model to opus</local-command-stdout>") +
+		userLine("s1", "<bash-input>ls</bash-input>") +
+		userLine("s1", "<bash-stdout>a.go</bash-stdout><bash-stderr></bash-stderr>") +
+		userLine("s1", "[Request interrupted by user]") +
+		userLine("s1", "<task-notification>\n<task-id>b1</task-id>") +
+		userLine("s1", "Another Claude session sent a message:\nhi") +
+		compact +
+		userLine("s1", "[Image #1] why is this red")
+
+	sess, msgs, _, err := parseDelta(context.Background(), strings.NewReader(data), 0, int64(len(data)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var roles []string
+	for _, m := range msgs {
+		roles = append(roles, m.Role)
+	}
+	want := "system,user,system,system,system,system,system,user"
+	if got := strings.Join(roles, ","); got != want {
+		t.Errorf("roles = %s, want %s", got, want)
+	}
+	if sess.Title != "[Image #1] why is this red" {
+		t.Errorf("title = %q, want the first typed prompt", sess.Title)
+	}
+
+	only := userLine("s1", "<bash-input>make test</bash-input>")
+	sess, _, _, err = parseDelta(context.Background(), strings.NewReader(only), 0, int64(len(only)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sess.Title != "<bash-input>make test</bash-input>" {
+		t.Errorf("title = %q, want the shell command when nothing else exists", sess.Title)
 	}
 }
