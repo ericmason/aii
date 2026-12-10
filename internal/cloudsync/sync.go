@@ -950,6 +950,7 @@ func (e *Engine) applyBundle(b *Bundle) (applyResult, int, error) {
 			res, newMsgs = applyExtended, len(tail)
 		case b.Epoch > localEpoch && len(bundleRows) < len(localRows) &&
 			!store.IsSyntheticSourcePath(existing.SourcePath) &&
+			(state == nil || state.ChainCount <= len(bundleRows)) &&
 			computeChain(b.Agent, b.SessionUID, bundleRows) == chainAt(b.Agent, b.SessionUID, localRows, len(bundleRows)):
 			// The newer version is a shorter copy of a session this
 			// machine indexed from its own transcript, for example when
@@ -959,7 +960,11 @@ func (e *Engine) applyBundle(b *Bundle) (applyResult, int, error) {
 			// extends the remote at this epoch instead of bumping it
 			// again. A pulled copy still takes the shorter version,
 			// because only the owner can decide its history got
-			// shorter.
+			// shorter. So does a copy that already synced more messages
+			// than the bundle has: the other machine had them too, so
+			// its transcript shrank on purpose. The data migration
+			// clears the stored chain count, so a relabeled session
+			// still keeps its messages here.
 			bundleHead := computeChain(b.Agent, b.SessionUID, bundleRows)
 			if err := e.DB.SaveSyncState(store.SyncState{
 				Agent: b.Agent, UID: b.SessionUID,

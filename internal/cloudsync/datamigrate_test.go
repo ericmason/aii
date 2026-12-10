@@ -161,6 +161,65 @@ func TestHigherEpochPrefixKeepsLongerLocalCopy(t *testing.T) {
 	}
 }
 
+// Two machines index the same transcript and have both synced all 4
+// messages. A's transcript shrinks to 2 and A pushes them under the next
+// epoch. B already synced the longer history, so B must take A's 2
+// messages; keeping its 4 would push the removed messages back to A.
+// Then B's transcript shrinks too, and both machines must stay at 2.
+func TestShrunkTranscriptReachesMachineThatSyncedLongerHistory(t *testing.T) {
+	repo := newTestRepo(t)
+	a, b := newMachine(t, repo), newMachine(t, repo)
+	full := []string{"m0", "m1", "m2", "m3"}
+	short := []string{"m0", "m1"}
+
+	a.seed(t, "claude_code", "u1", "/a/u1.jsonl", full...)
+	b.seed(t, "claude_code", "u1", "/b/u1.jsonl", full...)
+	mustPush(t, a)
+	mustPull(t, b)
+	mustPush(t, b)
+	if st, _ := b.db.GetSyncState("claude_code", "u1"); st == nil || st.Epoch != 1 || st.ChainCount != 4 {
+		t.Fatalf("B state before the shrink = %+v, want epoch 1 with 4 messages", st)
+	}
+
+	if err := a.db.DeleteBySourcePath("/a/u1.jsonl"); err != nil {
+		t.Fatal(err)
+	}
+	a.seed(t, "claude_code", "u1", "/a/u1.jsonl", short...)
+	if ps := mustPush(t, a); ps.Pushed != 1 {
+		t.Fatalf("A push after the shrink = %+v", ps)
+	}
+	if pl := mustPull(t, b); pl.Superseded != 1 {
+		t.Errorf("B pull = %+v, want 1 superseded", pl)
+	}
+	if got := b.contents(t, "claude_code", "u1"); !eq(got, short) {
+		t.Fatalf("B contents = %v, want %v", got, short)
+	}
+	mustPush(t, b)
+	mustPull(t, a)
+	if got := a.contents(t, "claude_code", "u1"); !eq(got, short) {
+		t.Fatalf("A contents = %v, want %v", got, short)
+	}
+
+	// B's own transcript shrinks as well, and B reindexes it.
+	if err := b.db.DeleteBySourcePath("/b/u1.jsonl"); err != nil {
+		t.Fatal(err)
+	}
+	b.seed(t, "claude_code", "u1", "/b/u1.jsonl", short...)
+	for _, m := range []*machine{b, a, b, a} {
+		if ps := mustPush(t, m); ps.Conflicts != 0 {
+			t.Errorf("push = %+v, want no conflict", ps)
+		}
+		if pl := mustPull(t, m); pl.Conflicts != 0 {
+			t.Errorf("pull = %+v, want no conflict", pl)
+		}
+	}
+	for name, m := range map[string]*machine{"A": a, "B": b} {
+		if got := m.contents(t, "claude_code", "u1"); !eq(got, short) {
+			t.Errorf("%s contents at the end = %v, want %v", name, got, short)
+		}
+	}
+}
+
 // When the owner's history gets shorter but stays a prefix of what it
 // pushed before, a pulled copy must take the shorter version. Keeping
 // the longer copy there would push the dropped messages back.
