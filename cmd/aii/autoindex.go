@@ -33,8 +33,10 @@ func dataDir() string {
 	return abs
 }
 
-func lockPath() string  { return filepath.Join(dataDir(), ".index.lock") }
-func stampPath() string { return filepath.Join(dataDir(), ".last-index") }
+func lockPath() string      { return filepath.Join(dataDir(), ".index.lock") }
+func stampPath() string     { return filepath.Join(dataDir(), ".last-index") }
+func syncLockPath() string  { return filepath.Join(dataDir(), ".sync.lock") }
+func syncStampPath() string { return filepath.Join(dataDir(), ".last-sync") }
 
 // warnStaleAfter is the grace period before query commands nag the
 // user about a stale index. Cron default is 5 min, so a healthy install
@@ -92,22 +94,35 @@ func markIndexed() {
 // file at the same path, and both would run. Release truncates the file
 // instead, which leaves it present and empty.
 func acquireIndexLock() (release func(), ok bool, otherPID int, err error) {
+	return acquireLock(lockPath(), true)
+}
+
+// acquireLockAt claims the advisory lock at path with the same three
+// outcomes as acquireIndexLock. `aii sync` uses it for the sync lock.
+func acquireLockAt(path string) (release func(), ok bool, otherPID int, err error) {
+	return acquireLock(path, false)
+}
+
+// acquireLock does the work for acquireIndexLock and acquireLockAt.
+// legacyPID turns on the transitional check for indexers started by a
+// pre-0.7.0 binary, which only ever took the index lock.
+func acquireLock(path string, legacyPID bool) (release func(), ok bool, otherPID int, err error) {
 	noop := func() {}
 	if err := os.MkdirAll(dataDir(), 0o755); err != nil {
 		return noop, false, 0, fmt.Errorf("create data dir %s: %w", dataDir(), err)
 	}
-	f, err := os.OpenFile(lockPath(), os.O_CREATE|os.O_RDWR, 0o600)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
-		return noop, false, 0, fmt.Errorf("open lock file %s: %w", lockPath(), err)
+		return noop, false, 0, fmt.Errorf("open lock file %s: %w", path, err)
 	}
 	locked, err := lockWithRetry(f)
 	if err != nil {
 		f.Close()
-		return noop, false, 0, fmt.Errorf("lock %s: %w", lockPath(), err)
+		return noop, false, 0, fmt.Errorf("lock %s: %w", path, err)
 	}
 	if !locked {
 		// Read the holder's PID for the message, not for a decision.
-		pid := readLockPID()
+		pid := readLockPIDAt(path)
 		f.Close()
 		return noop, false, pid, nil
 	}
@@ -125,7 +140,7 @@ func acquireIndexLock() (release func(), ok bool, otherPID int, err error) {
 	// parent reaps it. That costs at most a skipped interval, cron and
 	// launchd reap their children, and the whole block goes away next
 	// release, so it is not worth a platform-specific zombie check.
-	if pid := readLockPID(); pid > 0 && pid != os.Getpid() && processAlive(pid) {
+	if pid := readLockPIDAt(path); legacyPID && pid > 0 && pid != os.Getpid() && processAlive(pid) {
 		_ = unlockFile(f)
 		f.Close()
 		return noop, false, pid, nil
@@ -222,11 +237,14 @@ func indexLocked() (locked bool, pid int, err error) {
 	return false, 0, nil
 }
 
-// readLockPID returns the PID the current lock holder recorded, or 0
-// when the file is missing or empty. It says nothing about whether the
-// lock is held — only tryLockFile answers that.
-func readLockPID() int {
-	b, err := os.ReadFile(lockPath())
+// readLockPID returns the PID the current index lock holder recorded,
+// or 0 when the file is missing or empty. It says nothing about whether
+// the lock is held — only tryLockFile answers that.
+func readLockPID() int { return readLockPIDAt(lockPath()) }
+
+// readLockPIDAt is readLockPID for the lock file at path.
+func readLockPIDAt(path string) int {
+	b, err := os.ReadFile(path)
 	if err != nil {
 		return 0
 	}
