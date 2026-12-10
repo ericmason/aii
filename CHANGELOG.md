@@ -58,12 +58,15 @@ called out under **Changed** when they happen.
   Claude Code has since deleted, without growing the full-text
   indexes; it skips the fix and tries again on the following run if
   another process is writing to the database. With `aii sync`, each
-  machine relabels only the sessions it indexed from its own
-  transcripts, on its next `aii index`, and leaves copies pulled from
-  other machines alone. Its next `aii sync` uploads the relabeled
-  sessions under a newer version, and other machines replace their
-  copies when they pull it. A copy whose owning machine hasn't run
-  this version yet keeps the old roles. Two kinds of stored rows
+  machine relabels roles only in the sessions it indexed from its own
+  transcripts, on its next `aii index`, and leaves the roles in copies
+  pulled from other machines alone; it fixes the titles of both. Its
+  next `aii sync` uploads the relabeled sessions under a newer
+  version, and other machines replace their copies when they pull it.
+  A copy whose owning machine hasn't run this version yet keeps the
+  old roles. When two machines index the same transcript, the one
+  with more messages keeps them when the other pushes its relabeled
+  copy first, and uploads them on its next `aii sync`. Two kinds of stored rows
   stay role `user` until `aii index --source cc --full`
   reparses them, and only while the transcript still exists: a message
   that mixed typed text with tool output, and injected text that

@@ -174,6 +174,62 @@ func TestOpenForIndex_RetitleFallsBackToCommand(t *testing.T) {
 	}
 }
 
+// A copy pulled with `aii sync` gets the same title its owner gets, since
+// titles aren't part of what sync compares, but keeps its roles. Those
+// arrive from the owner under a newer version. Its tool output and
+// injected rows are still role user, so the title must skip them.
+func TestOpenForIndex_RetitlesPulledCopiesWithoutRelabeling(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "aii.db")
+	owned, _ := legacyDB(t, path)
+	db, err := OpenForIndex(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pulled := seed(t, db, &Session{Agent: "claude_code", UID: "cc-pulled", Title: "[tool_result id=toolu_01] ls output", SourcePath: SyntheticSourcePath("claude_code", "cc-pulled")}, []Message{
+		{Ordinal: 0, Role: "user", Content: "[tool_result id=toolu_01] zebrafish listing"},
+		{Ordinal: 1, Role: "user", Content: "<local-command-caveat>Caveat</local-command-caveat>"},
+		{Ordinal: 2, Role: "user", Content: "<command-name>/output-style</command-name>"},
+		{Ordinal: 3, Role: "user", Content: "Base directory for this skill: /x\n# skill"},
+		{Ordinal: 4, Role: "user", Content: "Another Claude session sent a message:\nhi"},
+		{Ordinal: 5, Role: "user", Content: "<local-command-stdout>Set model</local-command-stdout>"},
+		{Ordinal: 6, Role: "user", Content: "[Request interrupted by user]"},
+		{Ordinal: 7, Role: "user", Content: "<task-notification>\n<task-id>b1</task-id>"},
+		{Ordinal: 8, Role: "user", Content: "fix the tabs\nplease"},
+		{Ordinal: 9, Role: "assistant", Content: "[tool_result mentioned by assistant]"},
+	})
+	pulledCmd := seed(t, db, &Session{Agent: "claude_code", UID: "cc-pulled-cmd", Title: "<local-command-caveat>x", SourcePath: SyntheticSourcePath("claude_code", "cc-pulled-cmd")}, []Message{
+		{Ordinal: 0, Role: "user", Content: "[tool_result id=y] out"},
+		{Ordinal: 1, Role: "user", Content: "<local-command-caveat>x</local-command-caveat>"},
+		{Ordinal: 2, Role: "user", Content: "<command-name>/init</command-name>"},
+	})
+	pulledNone := seed(t, db, &Session{Agent: "claude_code", UID: "cc-pulled-none", Title: "[tool_result id=z] out", SourcePath: SyntheticSourcePath("claude_code", "cc-pulled-none")}, []Message{
+		{Ordinal: 0, Role: "user", Content: "[tool_result id=z] out"},
+		{Ordinal: 1, Role: "user", Content: "<system-reminder>r</system-reminder>"},
+	})
+	if _, err := db.Exec(`PRAGMA user_version = 0`); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+
+	db, err = OpenForIndex(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if got, want := sessionTitle(t, db, pulled), sessionTitle(t, db, owned); got != want || got != "fix the tabs" {
+		t.Errorf("pulled title = %q, owned title = %q, want both %q", got, want, "fix the tabs")
+	}
+	if got := sessionRoles(t, db, pulled); got != legacyRoles {
+		t.Errorf("pulled roles = %s, want them untouched: %s", got, legacyRoles)
+	}
+	if got := sessionTitle(t, db, pulledCmd); got != "<command-name>/init</command-name>" {
+		t.Errorf("pulled command title = %q, want the slash command", got)
+	}
+	if got := sessionTitle(t, db, pulledNone); got != "[tool_result id=z] out" {
+		t.Errorf("pulled title = %q, want the old title kept when nothing was typed", got)
+	}
+}
+
 // A query command must not run the data migration. It rewrites rows
 // across the whole database and holds the write lock while it does,
 // long enough on a large database for a concurrent index run to lose

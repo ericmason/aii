@@ -948,6 +948,26 @@ func (e *Engine) applyBundle(b *Bundle) (applyResult, int, error) {
 				return 0, 0, err
 			}
 			res, newMsgs = applyExtended, len(tail)
+		case b.Epoch > localEpoch && len(bundleRows) < len(localRows) &&
+			!store.IsSyntheticSourcePath(existing.SourcePath) &&
+			computeChain(b.Agent, b.SessionUID, bundleRows) == chainAt(b.Agent, b.SessionUID, localRows, len(bundleRows)):
+			// The newer version is a shorter copy of a session this
+			// machine indexed from its own transcript, for example when
+			// two machines index the same transcript and the one that
+			// is behind pushed first. Keep the local messages and
+			// record the bundle's epoch and chain, so the next push
+			// extends the remote at this epoch instead of bumping it
+			// again. A pulled copy still takes the shorter version,
+			// because only the owner can decide its history got
+			// shorter.
+			bundleHead := computeChain(b.Agent, b.SessionUID, bundleRows)
+			if err := e.DB.SaveSyncState(store.SyncState{
+				Agent: b.Agent, UID: b.SessionUID,
+				Epoch: b.Epoch, ChainCount: len(bundleRows), ChainHash: bundleHead[:],
+			}); err != nil {
+				return 0, 0, err
+			}
+			return applyUpToDate, 0, nil
 		case b.Epoch > localEpoch:
 			// Divergent higher epoch supersedes local content.
 			if _, err := e.DB.UpsertSessionFromSync(sess); err != nil {

@@ -105,6 +105,88 @@ func TestDataMigrationLeavesPulledCopiesAlone(t *testing.T) {
 	}
 }
 
+// Two machines can both index the same transcript from a real path, for
+// example a synced ~/.claude. Both migrate, which clears both stored
+// chains. Y has 3 messages and pushes first, under the next epoch. X
+// has those 3 plus 2 it hasn't pushed. Y's copy is a prefix of X's, so
+// X's pull must keep its 5 messages and adopt the epoch, and X's next
+// push must extend the remote rather than bump the epoch again.
+func TestHigherEpochPrefixKeepsLongerLocalCopy(t *testing.T) {
+	repo := newTestRepo(t)
+	x, y := newMachine(t, repo), newMachine(t, repo)
+
+	first := []string{"[tool_result] output one", "assistant reply", "typed prompt"}
+	sx := x.seed(t, "claude_code", "u1", "/x/u1.jsonl", first...)
+	y.seed(t, "claude_code", "u1", "/y/u1.jsonl", first...)
+	mustPush(t, x)
+	mustPull(t, y)
+	mustPush(t, y)
+
+	x.appendMsgs(t, sx, 3, "fourth", "fifth")
+	x.indexOpen(t)
+	y.indexOpen(t)
+
+	if ps := mustPush(t, y); ps.Pushed != 1 {
+		t.Fatalf("Y push after its migration = %+v, want 1 pushed", ps)
+	}
+	if pl := mustPull(t, x); pl.Superseded != 0 || pl.Conflicts != 0 {
+		t.Errorf("X pull = %+v, want no superseded copy and no conflict", pl)
+	}
+	want := []string{"[tool_result] output one", "assistant reply", "typed prompt", "fourth", "fifth"}
+	if got := x.contents(t, "claude_code", "u1"); !eq(got, want) {
+		t.Fatalf("X contents = %v, want its 5 messages kept", got)
+	}
+
+	if ps := mustPush(t, x); ps.Pushed != 1 || ps.Messages != 5 {
+		t.Fatalf("X push = %+v, want its 5 messages pushed", ps)
+	}
+	if pl := mustPull(t, y); pl.Extended != 1 || pl.Conflicts != 0 {
+		t.Errorf("Y pull = %+v, want 1 extended and no conflict", pl)
+	}
+	if got := y.contents(t, "claude_code", "u1"); !eq(got, want) {
+		t.Errorf("Y contents = %v, want %v", got, want)
+	}
+	if got := y.roles(t, "claude_code", "u1"); got != "tool,assistant,user,assistant,user" {
+		t.Errorf("Y roles = %s", got)
+	}
+
+	// Settled: nothing moves in either direction.
+	for _, m := range []*machine{x, y} {
+		if ps := mustPush(t, m); ps.Pushed != 0 || ps.Conflicts != 0 {
+			t.Errorf("push once settled = %+v, want nothing pushed", ps)
+		}
+		if pl := mustPull(t, m); pl.Superseded != 0 || pl.Extended != 0 || pl.Conflicts != 0 {
+			t.Errorf("pull once settled = %+v, want no changes", pl)
+		}
+	}
+}
+
+// When the owner's history gets shorter but stays a prefix of what it
+// pushed before, a pulled copy must take the shorter version. Keeping
+// the longer copy there would push the dropped messages back.
+func TestPulledCopyTakesShorterOwnerVersion(t *testing.T) {
+	repo := newTestRepo(t)
+	a, b := newMachine(t, repo), newMachine(t, repo)
+
+	a.seed(t, "claude_code", "u1", "/a/u1.jsonl", "m0", "m1", "m2", "m3")
+	mustPush(t, a)
+	mustPull(t, b)
+
+	if err := a.db.DeleteBySourcePath("/a/u1.jsonl"); err != nil {
+		t.Fatal(err)
+	}
+	a.seed(t, "claude_code", "u1", "/a/u1.jsonl", "m0", "m1")
+	if ps := mustPush(t, a); ps.Pushed != 1 {
+		t.Fatalf("A push after shortening = %+v", ps)
+	}
+	if pl := mustPull(t, b); pl.Superseded != 1 {
+		t.Errorf("B pull = %+v, want 1 superseded", pl)
+	}
+	if got := b.contents(t, "claude_code", "u1"); !eq(got, []string{"m0", "m1"}) {
+		t.Errorf("B contents = %v, want the owner's 2 messages", got)
+	}
+}
+
 // After the owner's migration relabels a session it already pushed, the
 // next push uploads the relabeled copy even though no message was
 // added, and a machine that pulls it gets role "tool". Afterward both

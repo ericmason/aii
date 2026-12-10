@@ -97,14 +97,16 @@ var dataMigrations = []dataMigration{
 //     text, such as a skill prompt with no "Base directory" header,
 //     stays role "user".
 //
-// It changes only sessions this machine indexed from its own
-// transcripts, never copies `aii sync` pulled from another machine
+// It changes roles only in sessions this machine indexed from its own
+// transcripts, never in copies `aii sync` pulled from another machine
 // (source_path starting with SyncSourcePrefix). The sync hash chain
 // covers each message's role, so a copy relabeled here would no longer
 // match the owner's history: the next push would claim a newer epoch
 // with this copy, and the owner's next pull would replace its own
 // messages with it and lose any it had not pushed yet. The owner
 // relabels its own sessions instead and uploads them on its next push.
+// Titles aren't in the chain, so the title statement fixes pulled
+// copies too.
 //
 // For that push, the first statement clears the stored sync chain of
 // every session the relabel changes. With no chain recorded, the next
@@ -113,7 +115,8 @@ var dataMigrations = []dataMigration{
 // finds they differ, and uploads them under a newer epoch, which
 // replaces the old copy on every machine that pulls it. A title change
 // alone doesn't reach other machines, because the chain covers only
-// messages.
+// messages, and a pull keeps the local title; each machine's own
+// migration fixes the titles of its copies instead.
 func claudeCodeRoleFix() []string {
 	ownSessions := `SELECT id FROM sessions
 	                 WHERE agent = 'claude_code'
@@ -142,14 +145,23 @@ func claudeCodeRoleFix() []string {
 		// The same rule as the parser's firstUserText: the first line of
 		// the first typed prompt, a command only when there is nothing
 		// else. A session with no typed prompt keeps its title.
+		//
+		// This one also covers copies pulled with `aii sync`. Sync
+		// doesn't compare titles and keeps a pulled copy's title when
+		// the owner pushes a new one, so a copy would otherwise keep a
+		// tool-output title its owner no longer has. A pulled copy's
+		// tool output and injected rows are still role user, so the
+		// subquery skips them by content.
 		`UPDATE sessions SET title = COALESCE((
 		    SELECT ` + title + ` FROM (
 		      SELECT ` + firstLine + ` AS t
 		        FROM messages m
 		       WHERE m.session_id = sessions.id AND m.role = 'user'
+		         AND NOT substr(m.content, 1, 12) = '[tool_result'
+		         AND NOT ` + prefixMatch("m.content", ClaudeCodeInjectedPrefixes) + `
 		       ORDER BY ` + prefixMatch("m.content", ClaudeCodeCommandPrefixes) + `, m.ordinal
 		       LIMIT 1)), title)
-		  WHERE id IN (` + ownSessions + `)
+		  WHERE agent = 'claude_code'
 		    AND (substr(title, 1, 12) = '[tool_result'
 		      OR ` + prefixMatch("title", ClaudeCodeInjectedPrefixes) + `
 		      OR ` + prefixMatch("title", ClaudeCodeCommandPrefixes) + `)`,
