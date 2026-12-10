@@ -96,18 +96,49 @@ var dataMigrations = []dataMigration{
 //     ClaudeCodeInjectedPrefixes are relabeled; an isMeta line with other
 //     text, such as a skill prompt with no "Base directory" header,
 //     stays role "user".
+//
+// It changes only sessions this machine indexed from its own
+// transcripts, never copies `aii sync` pulled from another machine
+// (source_path starting with SyncSourcePrefix). The sync hash chain
+// covers each message's role, so a copy relabeled here would no longer
+// match the owner's history: the next push would claim a newer epoch
+// with this copy, and the owner's next pull would replace its own
+// messages with it and lose any it had not pushed yet. The owner
+// relabels its own sessions instead and uploads them on its next push.
+//
+// For that push, the first statement clears the stored sync chain of
+// every session the relabel changes. With no chain recorded, the next
+// push can't report the session as up to date from the stored
+// counts; it compares the relabeled messages with the remote copy,
+// finds they differ, and uploads them under a newer epoch, which
+// replaces the old copy on every machine that pulls it. A title change
+// alone doesn't reach other machines, because the chain covers only
+// messages.
 func claudeCodeRoleFix() []string {
-	const ccSessions = `session_id IN (SELECT id FROM sessions WHERE agent = 'claude_code')`
+	ownSessions := `SELECT id FROM sessions
+	                 WHERE agent = 'claude_code'
+	                   AND substr(source_path, 1, ` + fmt.Sprint(len(SyncSourcePrefix)) + `) <> '` + SyncSourcePrefix + `'`
+	ccSessions := `session_id IN (` + ownSessions + `)`
+	toolRow := `substr(content, 1, 12) = '[tool_result'`
+	injectedRow := prefixMatch("content", ClaudeCodeInjectedPrefixes)
 	firstLine := `CASE WHEN instr(m.content, char(10)) > 0
 	                   THEN substr(m.content, 1, instr(m.content, char(10)) - 1)
 	                   ELSE m.content END`
 	title := fmt.Sprintf(`CASE WHEN length(t) > %d THEN substr(t, 1, %d) || '…' ELSE t END`,
 		claudeCodeTitleRunes, claudeCodeTitleRunes)
 	return []string{
+		`UPDATE sync_state SET chain_count = 0, chain_hash = x''
+		  WHERE agent = 'claude_code'
+		    AND session_uid IN (
+		      SELECT s.session_uid FROM sessions s
+		       WHERE s.id IN (` + ownSessions + `)
+		         AND EXISTS (SELECT 1 FROM messages
+		                      WHERE session_id = s.id AND role = 'user'
+		                        AND (` + toolRow + ` OR ` + injectedRow + `)))`,
 		`UPDATE messages SET role = 'tool'
-		  WHERE role = 'user' AND substr(content, 1, 12) = '[tool_result' AND ` + ccSessions,
+		  WHERE role = 'user' AND ` + toolRow + ` AND ` + ccSessions,
 		`UPDATE messages SET role = 'system'
-		  WHERE role = 'user' AND ` + prefixMatch("content", ClaudeCodeInjectedPrefixes) + ` AND ` + ccSessions,
+		  WHERE role = 'user' AND ` + injectedRow + ` AND ` + ccSessions,
 		// The same rule as the parser's firstUserText: the first line of
 		// the first typed prompt, a command only when there is nothing
 		// else. A session with no typed prompt keeps its title.
@@ -118,7 +149,7 @@ func claudeCodeRoleFix() []string {
 		       WHERE m.session_id = sessions.id AND m.role = 'user'
 		       ORDER BY ` + prefixMatch("m.content", ClaudeCodeCommandPrefixes) + `, m.ordinal
 		       LIMIT 1)), title)
-		  WHERE agent = 'claude_code'
+		  WHERE id IN (` + ownSessions + `)
 		    AND (substr(title, 1, 12) = '[tool_result'
 		      OR ` + prefixMatch("title", ClaudeCodeInjectedPrefixes) + `
 		      OR ` + prefixMatch("title", ClaudeCodeCommandPrefixes) + `)`,

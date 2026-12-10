@@ -196,7 +196,12 @@ func (s *Source) scanFile(ctx context.Context, db *store.DB, path string, full, 
 		if err != nil {
 			return fmt.Errorf("lookup session: %w", err)
 		}
-		if prior != nil && prior.Title != "" {
+		// A stored slash command or "!" command was only a stand-in
+		// for a session with no typed prompt yet; a typed prompt in
+		// this read replaces it.
+		replaceCommandTitle := prior != nil && hasAnyPrefix(prior.Title, store.ClaudeCodeCommandPrefixes) &&
+			!hasAnyPrefix(sess.Title, store.ClaudeCodeCommandPrefixes)
+		if prior != nil && prior.Title != "" && !replaceCommandTitle {
 			sess.Title = ""
 		}
 	}

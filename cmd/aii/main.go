@@ -1401,7 +1401,7 @@ func cmdHelpJSON() error {
 		CiteTokenFormat: "<agent_code>/<short_uid>:<ordinal>",
 		CiteTokenExpr:   `^(cc|cdx|cur|pi|oc|gem|cop|aid|cln|roo)/[0-9A-Za-z_-]{8,}:\d+$`,
 		AgentCodes:      []string{"cc", "cdx", "cur", "pi", "oc", "gem", "cop", "aid", "cln", "roo"},
-		Roles:           []string{"user", "assistant", "thinking", "tool"},
+		Roles:           []string{"user", "assistant", "thinking", "tool", "system"},
 		SinceFormats:    []string{"7d", "24h", "30m", "1w", "2026-01-01", "RFC3339"},
 		OutputModes:     []string{"pretty", "json", "ndjson"},
 		Env: []string{"AII_DB", "AII_AGENT", "AII_ASK_CMD", "AII_AIDER_ROOTS", "NO_COLOR", "FORCE_COLOR",

@@ -13,7 +13,9 @@ called out under **Changed** when they happen.
   `ai-title` (for example, "Tab size reduction") when the transcript
   has one. Otherwise the title is the first line of the first prompt
   you typed; a slash command or `!` shell command is the title only
-  when the session has no other prompt.
+  when the session has no other prompt, and a session indexed while it
+  had only a command gets your first typed prompt as its title once
+  `aii index` reads one.
 - `--role system` for `aii search` and `aii show`, and `role=system`
   in MCP `search` and `get_session`, return text an agent's harness
   wrote on your behalf. For Claude Code that is skill bodies, local
@@ -55,8 +57,14 @@ called out under **Changed** when they happen.
   rows already in the database, including sessions whose transcript
   Claude Code has since deleted, without growing the full-text
   indexes; it skips the fix and tries again on the following run if
-  another process is writing to the database. Two kinds of stored rows
-  stay role `user` until `aii index --source claude_code --full`
+  another process is writing to the database. With `aii sync`, each
+  machine relabels only the sessions it indexed from its own
+  transcripts, on its next `aii index`, and leaves copies pulled from
+  other machines alone. Its next `aii sync` uploads the relabeled
+  sessions under a newer version, and other machines replace their
+  copies when they pull it. A copy whose owning machine hasn't run
+  this version yet keeps the old roles. Two kinds of stored rows
+  stay role `user` until `aii index --source cc --full`
   reparses them, and only while the transcript still exists: a message
   that mixed typed text with tool output, and injected text that
   carries none of the prefixes listed in the source.
