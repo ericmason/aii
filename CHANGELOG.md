@@ -8,6 +8,13 @@ called out under **Changed** when they happen.
 
 ## [Unreleased]
 
+### Fixed
+- MCP clients no longer treat aii's tools (`search`, `get_session`,
+  `related`, `list_sessions`, `stats`) as destructive, so they stop
+  asking for your approval before each call. `aii mcp` now marks every
+  tool as read-only, non-destructive, and idempotent, and as reading
+  only the local index.
+
 ## [0.6.3] - 2026-11-10
 
 ### Added
