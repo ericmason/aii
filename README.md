@@ -25,6 +25,13 @@ Indexed sources:
 - **Claude Code** — `~/.claude/projects/*/*.jsonl`
 - **Codex** — `~/.codex/sessions/**/rollout-*.jsonl` + `~/.codex/history.jsonl`
 - **Cursor** — `~/Library/Application Support/Cursor/User/{workspaceStorage,globalStorage}/state.vscdb`
+- **pi** — `~/.pi/agent/sessions/*/*.jsonl` (honors `PI_CODING_AGENT_SESSION_DIR` and `PI_CODING_AGENT_DIR`)
+- **opencode** — `~/.local/share/opencode/opencode.db`, opened read-only (honors `XDG_DATA_HOME` and `OPENCODE_DB`)
+- **Gemini CLI** — `~/.gemini/tmp/*/chats/` (honors `GEMINI_CLI_HOME`)
+- **GitHub Copilot Chat in VS Code** — `chatSessions/` under each VS Code `workspaceStorage` folder, plus `globalStorage/emptyWindowChatSessions/`, for VS Code, VS Code Insiders, and VSCodium on macOS, Linux, and Windows
+- **Aider** — `.aider.chat.history.md` in each project. Aider has no central store, so aii looks next to every workspace already in the index (and that workspace's git root), plus any directories listed in `AII_AIDER_ROOTS`.
+- **Cline** — `~/.cline/data` (Cline CLI, or `$CLINE_DATA_DIR`, or `$CLINE_DIR/data`) and the VS Code extension's `globalStorage/saoudrizwan.claude-dev`
+- **Roo Code** — the VS Code extension's `globalStorage/rooveterinaryinc.roo-cline` and the Roo CLI's `~/.vscode-mock/global-storage`
 
 ## Install
 
@@ -108,18 +115,30 @@ machine-readable schema (commands, flags, cite-token grammar).
 ### `aii index` — build/update the index
 
 ```
-aii index [--source all|cc|codex|cursor] [--full] [--verbose]
+aii index [--source all|cc|codex|cursor|pi|opencode|gemini|copilot|aider|cline|roo] [--full] [--verbose]
           [--no-redact] [--redact-sources]
 ```
 
 Each source parses its own format and emits batches of
 `(session, new-messages)`. JSONL sources tail-follow by byte offset;
 Cursor composers are fingerprinted by bubble count, so only new bubbles
-are re-read. A single writer goroutine applies batches inside
+are re-read. Aider history files are re-read from the start of their
+last chat session; Cline and Roo Code tasks are re-read when the file
+changes, and only messages past the previously indexed prefix are
+added. A single writer goroutine applies batches inside
 per-session transactions.
 
-Incremental by default; `--full` wipes state and reindexes. `--verbose`
-logs each session as it's written and runs an `ANALYZE` at the end.
+pi files are append-only and tail-follow by byte offset like the other JSONL sources. opencode, Gemini CLI, and Copilot Chat rewrite earlier messages in place, so aii re-reads a whole session when it changes (by row counts and update times for opencode, by file size and mtime for the others) and replaces what it had indexed for it.
+
+Incremental by default; `--full` wipes state and reindexes. A full run
+then merges the full-text indexes, so they do not keep a copy of
+everything it replaced; run
+[`aii compact`](#aii-compact--shrink-the-database-file) afterwards to
+return the space that merge frees to the filesystem. `--verbose`
+logs each session as it's written, logs each item a source skips, and
+runs an `ANALYZE` at the end. Without it, a source logs only its
+summary line, so a scheduled run stays a few lines long however many
+items it walks past.
 
 **Redaction.** By default, common secret shapes (Anthropic/OpenAI/GitHub
 tokens, AWS access keys, JWTs, PEM-armored private keys, passwords in
@@ -128,14 +147,14 @@ URLs, Authorization headers, …) are scrubbed out of message content
 Pass `--no-redact` to keep raw content. Pass `--redact-sources` to also
 rewrite the underlying transcript files in place — this is destructive
 and only touches JSONL sources (Claude Code + Codex); Cursor's SQLite
-store is skipped. The list of patterns lives in
+store is skipped, and so are pi, opencode, Gemini CLI, Copilot Chat, Aider, Cline, and Roo Code, which aii only reads. The list of patterns lives in
 [`internal/redact/redact.go`](internal/redact/redact.go); add to it if
 your workflow has a proprietary token shape.
 
 ### `aii search` — hybrid full-text search
 
 ```
-aii search <query> [--agent cc|codex|cursor] [--workspace DIR] [--role user|assistant|tool|thinking]
+aii search <query> [--agent cc|codex|cursor|pi|opencode|gemini|copilot|aider|cline|roo] [--workspace DIR] [--role user|assistant|tool|thinking]
                    [--since 7d|2026-01-01] [--limit 20] [--offset 0]
                    [--pretty|--ndjson|--json] [--agent-mode] [--max-bytes N]
 ```
@@ -152,7 +171,7 @@ Output mode resolution:
 ### `aii sessions` — browse sessions by time / agent / workspace
 
 ```
-aii sessions [--agent cc|codex|cursor] [--workspace DIR]
+aii sessions [--agent cc|codex|cursor|pi|opencode|gemini|copilot|aider|cline|roo] [--workspace DIR]
              [--since 7d|2026-01-01] [--until 1d|2026-01-15]
              [--limit 50] [--offset 0] [--order asc|desc]
              [--pretty|--ndjson|--json] [--max-bytes N]
@@ -184,7 +203,7 @@ aii show <uid>|--last [--format md|plain|ndjson]
                       [--role ...] [--max-msg-chars N] [--max-bytes N]
 ```
 
-Accepts a full uid or the 8-char prefix. Slicing options:
+Accepts a full uid or any prefix that matches one session. Slicing options:
 - `--around 42 --span 3` — ±3 messages around ordinal 42.
 - `--from 40 --to 60` — inclusive ordinal range.
 - Neither — full session.
@@ -240,6 +259,67 @@ below.
 `stats` prints session/message counts per agent and the latest
 timestamp. `doctor` shows the DB path, source paths, and per-agent
 counts — run it first if something looks off.
+
+### `aii compact` — shrink the database file
+
+```
+aii compact [--no-vacuum] [--quiet]
+```
+
+Merges both full-text indexes and then rewrites the database without
+the pages that merge frees.
+
+FTS5 does not erase a deleted message's terms. The delete trigger
+appends a marker, and the terms and the marker both stay on disk until
+a merge discards them. Reindexing a transcript deletes and reinserts
+its messages, so an index that has been rebuilt a few times holds
+several copies of text no search can return. SQLite merges small runs
+of segments as they are written, but on a large index those automatic
+merges never reach the oldest segments.
+
+`aii index --full` merges the indexes itself, which stops the growth.
+`aii compact` is what gives the space back: run it once on a database
+that is already large, or after a full reindex when you want the file
+smaller rather than reused.
+
+Both steps hold SQLite's write lock for minutes on a large database,
+so `aii compact` takes the index lock and refuses to run while an
+indexer holds it.
+
+Emptying the write-ahead log is what hands the space back, and that
+needs every reader out of the way. If another aii process is reading
+the database — `aii serve`, `aii tui`, a query — `aii compact` waits a
+few seconds, then says so and exits non-zero. The database is intact
+and the merge is kept; only the space is still spoken for, and the
+next index run or `aii compact` releases it. `aii index` reports the
+same condition and still indexes.
+
+Both also need temporary disk space. The merge goes through the
+write-ahead log, which grows to about the size of the indexes it
+rewrites. `VACUUM` writes a second copy of the database and a
+temporary file alongside it, so it can need [up to twice the size of
+the database](https://www.sqlite.org/lang_vacuum.html), part of it in
+the temporary directory, which may be on another volume. Keep that
+much free; `VACUUM` rolls back and leaves the original intact if it
+runs out. Pass `--no-vacuum` to merge the indexes and leave the freed
+pages inside the file for later writes to reuse.
+
+### `aii usage` — token usage over time
+
+```
+aii usage --since 2026-01-01 --by month
+aii usage --since 30d --by day,model
+aii usage --since 7d --by session --limit 10
+aii usage --agent codex --by workspace --json
+```
+
+Reports the input, output, cache write, and cache read tokens that the index recorded from Claude Code and Codex transcripts. `--by` takes one or more of `day`, `month`, `model`, `agent`, `workspace`, and `session` (default `day`). Days and months use your local time zone. A bare date in `--since` or `--until` is a whole local day, so `--since 2026-01-05 --until 2026-01-05` covers that one day. Output follows the other list commands: a table on a terminal, ndjson when piped, or `--json` for one object with `rows` and `totals`.
+
+aii records usage as it indexes and keeps it after the agent deletes the transcript, so history extends past Claude Code's 30-day transcript retention. To record usage for transcripts indexed before this feature existed, run `aii index --full` once.
+
+- **Claude Code**: each API response counts once, keyed by its message id and request id (the message id alone when the line has no request id). Claude Code writes one transcript line per content block of a response, and a resumed session copies earlier responses into its new transcript; neither is counted twice. Subagent transcripts (`<session>/subagents/`) count toward the session that started them.
+- **Codex**: rollouts log a running total for the session (`token_count` events). Each day gets the increase recorded that day. When the running total starts over, for example after the session is resumed, aii counts the new total in full instead of losing it. Codex counts cached input inside its input tokens; aii reports that part as cache read and the rest as input.
+- Other agents don't record usage yet. Cursor stores token counts on only a small fraction of its messages, and the remaining agents are not wired up.
 
 ### `aii serve` / `aii ui` / `aii tui`
 
@@ -304,8 +384,8 @@ token** in the format:
 <agent_code>/<short_uid>:<ordinal>
 ```
 
-- `agent_code` — `cc` (Claude Code), `cdx` (Codex), `cur` (Cursor).
-- `short_uid` — first 8 chars of the session UUID.
+- `agent_code` — `cc` (Claude Code), `cdx` (Codex), `cur` (Cursor), `pi` (pi), `oc` (opencode), `gem` (Gemini CLI), `cop` (Copilot Chat), `aid` (Aider), `cln` (Cline), `roo` (Roo Code).
+- `short_uid` — the shortest prefix of the session id, at least 8 chars, that no other indexed session shares. Most are 8 chars; Codex ids started within the same minute get a longer one. A prefix that matches more than one session is an error that lists the matches, never a guess. For opencode, the `ses_` prefix of the session id is dropped first. For pi, whose session ids start with a timestamp, the id starts at its last group, so sessions started in the same minute get different short ids; `aii show` also accepts the full session id pi prints. Aider has no session IDs, so aii derives a hex ID from the history file path and the session's position in it. Cline and Roo Code task IDs also start with a timestamp, so tasks started close together get longer short ids (the full task ID for Cline tasks started within a few milliseconds of each other).
 - `ordinal` — 0-indexed position of the message within the session.
 
 Example: `cc/32e869ac:319`. You can hand this token back to `aii show`
@@ -313,7 +393,7 @@ or the MCP `get_session` tool as the session ref — the ordinal will be
 used as the anchor if you don't pass one explicitly. Regex:
 
 ```
-^(cc|cdx|cur)/[0-9a-f]{8}:\d+$
+^(cc|cdx|cur|pi|oc|gem|cop|aid|cln|roo)/[0-9A-Za-z_-]{8,}:\d+$
 ```
 
 ### Token budgets
@@ -472,6 +552,7 @@ Environment variables:
 | `AII_DB`        | Override DB path. Default: `~/.local/share/aii/aii.db`. |
 | `AII_AGENT`     | Force ndjson output regardless of TTY.                   |
 | `AII_ASK_CMD`   | Default command for `aii ask` (e.g. `ollama run llama3`).|
+| `AII_AIDER_ROOTS` | Extra directories to search for `.aider.chat.history.md`, separated by `:` (`;` on Windows). |
 | `NO_COLOR`      | Disable ANSI color in pretty output.                     |
 | `FORCE_COLOR`   | Force ANSI color even when piped.                        |
 | `AII_SYNC_PASSPHRASE` | Sync passphrase for non-interactive `sync init`.   |
@@ -485,6 +566,12 @@ internal/source/         # pluggable source.Source interface
 internal/source/claudecode   # claude code jsonl parser
 internal/source/codex        # codex rollouts + history parser
 internal/source/cursor       # cursor sqlite storage parser
+internal/source/pi           # pi session jsonl parser
+internal/source/opencode     # opencode sqlite parser (read-only)
+internal/source/gemini       # gemini cli chat recording parser
+internal/source/copilot      # vs code copilot chat session parser
+internal/source/aider        # aider .aider.chat.history.md parser
+internal/source/cline        # cline + roo code task storage parser
 internal/indexer/        # orchestrates sources → single writer goroutine
 internal/store/          # sqlite schema, search (hybrid FTS), migrations
 internal/web/            # local HTTP UI
@@ -498,10 +585,18 @@ virtual tables (`messages_fts`, `messages_fts_tri`) are kept in sync
 via triggers. `store.Search` UNIONs both, dedupes by message id, ranks
 sessions by best bm25, and returns the top-K with up to 3 excerpts.
 
-Schema lives in `internal/store/schema.go`. Two idempotent migrations
-run on open: adding a `summary` column, and wiring the trigram triggers
-(the second is the migration that also rebuilds the trigram shadow
-index if it's empty).
+Schema lives in `internal/store/schema.go`. Opening the database applies
+the cheap idempotent migrations: the added columns (`summary`,
+`token_usage.seq`, `index_state.needs_reindex`) and the trigram
+triggers. The rebuilds that read every message — the trigram shadow
+index and the search covering index — run only in `store.OpenForIndex`,
+which `aii index` calls while it holds the index lock. A query command
+would otherwise hold SQLite's single write lock for minutes and the
+index run would lose batches to `SQLITE_BUSY`.
+
+A batch that still cannot be written sets `index_state.needs_reindex`
+for its file, and the next run reads that file from the start instead
+of skipping it as unchanged.
 
 ## Troubleshooting
 
@@ -518,6 +613,9 @@ index if it's empty).
   "params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":
   {"name":"smoke","version":"0"}}}' | aii mcp` — you should see a JSON
   response. Real errors go to stderr.
+- **The database is much larger than the transcripts it indexes.** The
+  full-text indexes are probably holding text that reindexing
+  replaced. Run `aii compact`.
 - **`aii doctor`** is the canonical "is everything wired up" check.
 
 ## Contributing

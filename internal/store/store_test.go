@@ -1,9 +1,13 @@
 package store
 
 import (
+	"context"
+	"database/sql"
 	"fmt"
 	"path/filepath"
+	"reflect"
 	"sort"
+	"strings"
 	"testing"
 )
 
@@ -12,9 +16,9 @@ import (
 // schema's WAL pragmas exercise the real open path.
 func openTestDB(t *testing.T) *DB {
 	t.Helper()
-	db, err := Open(filepath.Join(t.TempDir(), "aii.db"))
+	db, err := OpenForIndex(filepath.Join(t.TempDir(), "aii.db"))
 	if err != nil {
-		t.Fatalf("Open: %v", err)
+		t.Fatalf("OpenForIndex: %v", err)
 	}
 	t.Cleanup(func() { db.Close() })
 	return db
@@ -91,6 +95,112 @@ func TestSearch_MatchesAndDedupes(t *testing.T) {
 
 	// Ensure the other session hasn't leaked into unrelated queries.
 	_ = sidB
+}
+
+func TestSearch_BooleanOperators(t *testing.T) {
+	db := openTestDB(t)
+	sidA := seed(t, db, &Session{
+		Agent: "claudecode", UID: "sess-a", Workspace: "repoA",
+		Title: "session a", StartedAt: 100, EndedAt: 200, SourcePath: "/tmp/a.jsonl",
+	}, []Message{{Ordinal: 1, Role: "user", TS: 100, Content: "download the archive"}})
+	sidB := seed(t, db, &Session{
+		Agent: "claudecode", UID: "sess-b", Workspace: "repoB",
+		Title: "session b", StartedAt: 300, EndedAt: 400, SourcePath: "/tmp/b.jsonl",
+	}, []Message{{Ordinal: 1, Role: "user", TS: 300, Content: "extract into scratch"}})
+	sidC := seed(t, db, &Session{
+		Agent: "claudecode", UID: "sess-c", Workspace: "repoC",
+		Title: "session c", StartedAt: 500, EndedAt: 600, SourcePath: "/tmp/c.jsonl",
+	}, []Message{{Ordinal: 1, Role: "user", TS: 500, Content: "download ab archive"}})
+
+	sessions := func(q string) map[int64]bool {
+		t.Helper()
+		results, err := db.Search(Query{Text: q})
+		if err != nil {
+			t.Fatalf("Search(%q): %v", q, err)
+		}
+		got := map[int64]bool{}
+		for _, r := range results {
+			got[r.SessionID] = true
+		}
+		return got
+	}
+
+	if got := sessions("download OR extract OR scratch OR app"); !got[sidA] || !got[sidB] {
+		t.Errorf("OR query should match both sessions, got %v", got)
+	}
+	if got := sessions("extract NOT download"); got[sidA] || !got[sidB] {
+		t.Errorf("NOT query should match only session B, got %v", got)
+	}
+	if got := sessions("OR"); len(got) != 0 {
+		t.Errorf("bare operator should match nothing, got %v", got)
+	}
+	// A short excluded term must not let the trigram branch bring it back.
+	if got := sessions("download NOT ab"); !got[sidA] || got[sidC] {
+		t.Errorf("download NOT ab should match A but not C, got %v", got)
+	}
+	if got := sessions("NOT download"); len(got) != 0 {
+		t.Errorf("leading NOT should match nothing, got %v", got)
+	}
+}
+
+// A message matched by both indexes counts once, and every excerpt carries
+// a highlighted snippet from the index that scored it.
+func TestSearch_SnippetsAndMatchCount(t *testing.T) {
+	db := openTestDB(t)
+	sid := seed(t, db, &Session{
+		Agent: "claudecode", UID: "sess-snip", Workspace: "repo",
+		Title: "snippets", StartedAt: 100, EndedAt: 200,
+		SourcePath: "/tmp/snip.jsonl",
+	}, []Message{
+		// porter (auth* -> authentication) and trigram ("auth") both match
+		{Ordinal: 1, Role: "user", TS: 100, Content: "The authentication flow is broken."},
+		// trigram only: porter sees the single token "oauthtoken"
+		{Ordinal: 2, Role: "assistant", TS: 110, Content: "Refresh the OAuthToken first."},
+		{Ordinal: 3, Role: "user", TS: 120, Content: "Unrelated text."},
+	})
+	// Many other sessions so the snippet pass has to pick its rows out of
+	// a wider id range.
+	for i := 0; i < 5; i++ {
+		seed(t, db, &Session{
+			Agent: "codex", UID: fmt.Sprintf("other-%d", i), Workspace: "repo",
+			Title: "other", StartedAt: int64(300 + i), EndedAt: int64(400 + i),
+			SourcePath: fmt.Sprintf("/tmp/other-%d.jsonl", i),
+		}, []Message{
+			{Ordinal: 1, Role: "user", TS: int64(300 + i), Content: "auth handler mentioned once, with a lot of other words around it"},
+		})
+	}
+
+	results, err := db.Search(Query{Text: "auth", Limit: 10})
+	if err != nil {
+		t.Fatalf("Search: %v", err)
+	}
+	var got *Result
+	for i := range results {
+		if results[i].SessionID == sid {
+			got = &results[i]
+		}
+		for _, ex := range results[i].Excerpts {
+			if !strings.Contains(strings.ToLower(ex.Snippet), "«auth") {
+				t.Errorf("session %d ordinal %d: snippet %q lacks a highlighted match", results[i].SessionID, ex.Ordinal, ex.Snippet)
+			}
+		}
+	}
+	if got == nil {
+		t.Fatalf("session %d missing from %+v", sid, results)
+	}
+	if got.MatchCount != 2 {
+		t.Errorf("match_count: want 2 (one per message), got %d", got.MatchCount)
+	}
+	if len(got.Excerpts) != 2 {
+		t.Fatalf("want 2 excerpts, got %+v", got.Excerpts)
+	}
+	ordinals := map[int]bool{}
+	for _, ex := range got.Excerpts {
+		ordinals[ex.Ordinal] = true
+	}
+	if !ordinals[1] || !ordinals[2] {
+		t.Errorf("want excerpts for ordinals 1 and 2, got %+v", got.Excerpts)
+	}
 }
 
 func TestSearch_FiltersByAgentWorkspaceRoleTime(t *testing.T) {
@@ -284,3 +394,137 @@ func equalInt64(a, b []int64) bool {
 }
 
 func sprintf(format string, args ...any) string { return fmt.Sprintf(format, args...) }
+
+// An index run must not fail while another process holds the write
+// lock, for example while it builds the search index on a large
+// database, and Search must work until the index exists.
+func TestOpen_SearchIndexWhileDatabaseLocked(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "aii.db")
+	db, err := OpenForIndex(path)
+	if err != nil {
+		t.Fatalf("OpenForIndex: %v", err)
+	}
+	sid := seed(t, db, &Session{
+		Agent: "claudecode", UID: "sess-lock", Workspace: "repo",
+		Title: "lock", StartedAt: 100, EndedAt: 200, SourcePath: "/tmp/lock.jsonl",
+	}, []Message{
+		{Ordinal: 1, Role: "user", TS: 100, Content: "authentication is broken"},
+		{Ordinal: 2, Role: "assistant", TS: 110, Content: "Refresh the OAuthToken first."},
+	})
+	want, err := db.Search(Query{Text: "auth"})
+	if err != nil {
+		t.Fatalf("Search with index: %v", err)
+	}
+	if _, err := db.Exec(`DROP INDEX ` + searchIndexName); err != nil {
+		t.Fatalf("drop index: %v", err)
+	}
+	db.Close()
+
+	// A second connection holds the write lock, as another process would.
+	other, err := sql.Open("sqlite", "file:"+path+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatalf("open locker: %v", err)
+	}
+	defer other.Close()
+	ctx := context.Background()
+	conn, err := other.Conn(ctx)
+	if err != nil {
+		t.Fatalf("locker conn: %v", err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		t.Fatalf("BEGIN IMMEDIATE: %v", err)
+	}
+
+	db2, err := OpenForIndex(path)
+	if err != nil {
+		t.Fatalf("OpenForIndex while locked: %v", err)
+	}
+	defer db2.Close()
+	if ok, err := indexExists(db2, searchIndexName); err != nil || ok {
+		t.Fatalf("index should still be missing: exists=%v err=%v", ok, err)
+	}
+
+	if _, err := conn.ExecContext(ctx, `ROLLBACK`); err != nil {
+		t.Fatalf("ROLLBACK: %v", err)
+	}
+
+	got, err := db2.Search(Query{Text: "auth"})
+	if err != nil {
+		t.Fatalf("Search without index: %v", err)
+	}
+	if len(got) != 1 || got[0].SessionID != sid {
+		t.Fatalf("want session %d, got %+v", sid, got)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("results differ without the index:\n got %+v\nwant %+v", got, want)
+	}
+
+	// A later index run builds the index, and the earlier handle starts
+	// using it.
+	db3, err := OpenForIndex(path)
+	if err != nil {
+		t.Fatalf("OpenForIndex after unlock: %v", err)
+	}
+	db3.Close()
+	if ok, err := indexExists(db2, searchIndexName); err != nil || !ok {
+		t.Fatalf("index should exist after unlocked Open: exists=%v err=%v", ok, err)
+	}
+	got, err = db2.Search(Query{Text: "auth"})
+	if err != nil {
+		t.Fatalf("Search after index build: %v", err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("results differ after index build:\n got %+v\nwant %+v", got, want)
+	}
+	if !db2.hasSearchIndex.Load() {
+		t.Errorf("Search should have noticed the new index")
+	}
+}
+
+// Snippets come out the same when the page's ids span several snippet
+// queries.
+func TestSearch_SnippetsAcrossBatches(t *testing.T) {
+	db := openTestDB(t)
+	for i := 0; i < 6; i++ {
+		seed(t, db, &Session{
+			Agent: "codex", UID: fmt.Sprintf("batch-%d", i), Workspace: "repo",
+			Title: "batch", StartedAt: int64(100 + i), EndedAt: int64(200 + i),
+			SourcePath: fmt.Sprintf("/tmp/batch-%d.jsonl", i),
+		}, []Message{
+			{Ordinal: 1, Role: "user", TS: int64(100 + i), Content: "authentication fails on login"},
+			{Ordinal: 2, Role: "assistant", TS: int64(101 + i), Content: "check the OAuthToken expiry"},
+			{Ordinal: 3, Role: "user", TS: int64(102 + i), Content: fmt.Sprintf("auth retry %d worked", i)},
+		})
+	}
+
+	want, err := db.Search(Query{Text: "auth", Limit: 50})
+	if err != nil {
+		t.Fatalf("Search: %v", err)
+	}
+	excerpts := 0
+	for _, r := range want {
+		excerpts += len(r.Excerpts)
+	}
+	old := snippetBatchSize
+	snippetBatchSize = 2
+	t.Cleanup(func() { snippetBatchSize = old })
+	if excerpts <= snippetBatchSize {
+		t.Fatalf("need more than %d excerpts to force several batches, got %d", snippetBatchSize, excerpts)
+	}
+
+	got, err := db.Search(Query{Text: "auth", Limit: 50})
+	if err != nil {
+		t.Fatalf("Search with small batches: %v", err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("results differ with small batches:\n got %+v\nwant %+v", got, want)
+	}
+	for _, r := range got {
+		for _, ex := range r.Excerpts {
+			if !strings.Contains(ex.Snippet, "«") {
+				t.Errorf("session %d ordinal %d: snippet %q lacks a highlighted match", r.SessionID, ex.Ordinal, ex.Snippet)
+			}
+		}
+	}
+}

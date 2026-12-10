@@ -27,7 +27,7 @@ type model struct {
 	input    textinput.Model
 	results  []store.Result
 	cursor   int
-	agent    string // "", "claude_code", "codex", "cursor"
+	agent    string // "", "claude_code", "codex", "cursor", "pi", "opencode", "gemini", "copilot", "aider", "cline", "roo_code"
 	err      error
 	status   string
 	width    int
@@ -78,7 +78,7 @@ func (m model) doSearch(q string) tea.Cmd {
 
 func (m model) loadPreview(r store.Result) tea.Cmd {
 	return func() tea.Msg {
-		s, err := m.db.SessionByUIDAny(r.SessionUID)
+		s, err := m.db.SessionByUID(r.Agent, r.SessionUID)
 		if err != nil || s == nil {
 			return previewMsg{}
 		}
@@ -347,12 +347,24 @@ func agentShort(a string) string {
 		return "cdx"
 	case "cursor":
 		return "cur"
+	case "opencode":
+		return "oc"
+	case "gemini":
+		return "gem"
+	case "copilot":
+		return "cop"
+	case "aider":
+		return "aid"
+	case "cline":
+		return "cln"
+	case "roo_code":
+		return "roo"
 	}
 	return a
 }
 
 func nextAgent(cur string) string {
-	order := []string{"", "claude_code", "codex", "cursor"}
+	order := []string{"", "claude_code", "codex", "cursor", "pi", "opencode", "gemini", "copilot", "aider", "cline", "roo_code"}
 	for i, a := range order {
 		if a == cur {
 			return order[(i+1)%len(order)]

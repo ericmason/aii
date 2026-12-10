@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/ericmason/aii/internal/store"
 )
 
 // NormalizeAgent mirrors the CLI's agent alias table. Exposed (capital)
@@ -19,6 +21,20 @@ func NormalizeAgent(a string) string {
 		return "codex"
 	case "cursor", "cur":
 		return "cursor"
+	case "pi":
+		return "pi"
+	case "opencode", "oc":
+		return "opencode"
+	case "gemini", "gem":
+		return "gemini"
+	case "copilot", "cop":
+		return "copilot"
+	case "aider", "aid":
+		return "aider"
+	case "cline", "cln":
+		return "cline"
+	case "roo", "roo_code":
+		return "roo_code"
 	}
 	return a
 }
@@ -50,25 +66,44 @@ func ShortAgent(a string) string {
 		return "cdx"
 	case "cursor":
 		return "cur"
+	case "opencode":
+		return "oc"
+	case "gemini":
+		return "gem"
+	case "copilot":
+		return "cop"
+	case "aider":
+		return "aid"
+	case "cline":
+		return "cln"
+	case "roo_code":
+		return "roo"
 	}
 	return a
 }
 
-// ShortUID is the 8-char prefix used in cite tokens. Stable across
-// calls: we never shuffle uid characters.
-func ShortUID(uid string) string {
-	if len(uid) <= 8 {
-		return uid
+// ShortUID is the id prefix used in cite tokens: the shortest prefix,
+// at least 8 chars, that no other indexed session shares.
+func ShortUID(db *store.DB, uid string) string { return db.CiteUID(uid) }
+
+// RefAgent returns the agent named by a cite token's code ("cdx/…" →
+// "codex"), or "" when the ref has no agent prefix. Lookups use it to
+// pick between sessions of different agents that share an id.
+func RefAgent(ref string) string {
+	ref = strings.TrimSpace(ref)
+	i := strings.Index(ref, "/")
+	if i <= 0 {
+		return ""
 	}
-	return uid[:8]
+	return NormalizeAgent(ref[:i])
 }
 
-// parseSessionRef accepts either a bare uid (full or 8-char short) or
-// a cite token like "cc/abc12345:42". Returns (uid, ordinal) where
+// parseSessionRef accepts either a bare uid (full or any unique prefix)
+// or a cite token like "cc/abc12345:42". Returns (uid, ordinal) where
 // ordinal is -1 when the ref didn't carry one. The agent prefix is
-// informational only — SessionByUIDAny ignores it and looks up by uid
-// suffix match, so different agents with colliding uids are
-// disambiguated by the first hit (rare; uids are UUIDs).
+// informational only — SessionByUIDAny ignores it, looks up by uid
+// prefix, and returns an error listing the candidates when the prefix
+// matches more than one session.
 func parseSessionRef(ref string) (string, int) {
 	ref = strings.TrimSpace(ref)
 	if ref == "" {
@@ -78,6 +113,8 @@ func parseSessionRef(ref string) (string, int) {
 	if i := strings.Index(ref, "/"); i >= 0 {
 		ref = ref[i+1:]
 	}
+	// opencode prints session ids as ses_<id>; the index stores <id>.
+	ref = strings.TrimPrefix(ref, "ses_")
 	ordinal := -1
 	if i := strings.LastIndex(ref, ":"); i >= 0 {
 		var n int

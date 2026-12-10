@@ -1,12 +1,12 @@
 ---
 name: aii
-description: Search and recall past AI coding conversations (Claude Code, Codex, Cursor) indexed locally by aii. Use when the user says "remember when", "last time", "what did we", "how did I fix", references prior decisions/commands/errors, or asks about past work that predates the current conversation. Also use proactively before making recommendations that build on prior work.
+description: Search and recall past AI coding conversations (Claude Code, Codex, Cursor, pi, opencode, Gemini CLI, GitHub Copilot Chat, Aider, Cline, Roo Code) indexed locally by aii. Use when the user says "remember when", "last time", "what did we", "how did I fix", references prior decisions/commands/errors, or asks about past work that predates the current conversation. Also use proactively before making recommendations that build on prior work.
 ---
 
 # aii — search past AI chats
 
-`aii` is a local SQLite FTS index over the user's Claude Code, Codex, and
-Cursor transcripts. Query it to recover context the user expects you to
+`aii` is a local SQLite FTS index over the user's Claude Code, Codex,
+Cursor, pi, opencode, Gemini CLI, GitHub Copilot Chat, Aider, Cline, and Roo Code transcripts. Query it to recover context the user expects you to
 "remember" — prior decisions, commands run, error messages seen,
 implementations discussed.
 
@@ -46,10 +46,12 @@ Every excerpt and message carries a stable token:
 <agent_code>/<short_uid>:<ordinal>     e.g.  cc/32e869ac:319
 ```
 
-- `agent_code` ∈ {`cc` = Claude Code, `cdx` = Codex, `cur` = Cursor}
-- `short_uid` = first 8 chars of the session UUID
+- `agent_code` ∈ {`cc` = Claude Code, `cdx` = Codex, `cur` = Cursor, `pi` = pi, `oc` = opencode, `gem` = Gemini CLI, `cop` = Copilot Chat, `aid` = Aider, `cln` = Cline, `roo` = Roo Code}
+- `short_uid` = shortest prefix of the session id, at least 8 chars, that no other session shares; copy it whole
 - `ordinal` = 0-indexed position within the session
-- Regex: `^(cc|cdx|cur)/[0-9a-f]{8}:\d+$`
+- Regex: `^(cc|cdx|cur|pi|oc|gem|cop|aid|cln|roo)/[0-9A-Za-z_-]{8,}:\d+$`
+- Keep the agent code when you pass a token back: it picks the right session when two agents share an id. Ids match without regard to case.
+- If `aii show` says an id is ambiguous, it lists the matching sessions; rerun with one of the listed ids.
 
 **When you cite a claim back to the user, use this token.** It's
 copy-pasteable and round-trips to `get_session` / `aii show`.
@@ -170,6 +172,18 @@ aii related <uid> --limit 5
 aii stats
 aii doctor       # DB path, source paths, per-agent counts
 ```
+
+### Token usage
+
+For "how many tokens did I use" questions, read the usage the index recorded from Claude Code and Codex transcripts. It covers days whose transcripts the agent has since deleted.
+
+```sh
+aii usage --since 30d --by day             # daily totals (local days)
+aii usage --since 2026-01-01 --by month,model
+aii usage --since 7d --by session --limit 10 --json   # biggest sessions, with cite tokens
+```
+
+`--by` accepts `day`, `month`, `model`, `agent`, `workspace`, and `session`, comma-separated. Report the four counts (input, output, cache write, cache read) as tokens, not money.
 
 ## Citing back to the user
 

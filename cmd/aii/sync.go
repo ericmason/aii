@@ -195,7 +195,10 @@ func loadSyncEngine(db *store.DB, verbose bool) (*cloudsync.Engine, error) {
 	eng.LockForApply = func() (func(), error) {
 		var pid int
 		for attempt := 0; attempt < 20; attempt++ {
-			release, ok, otherPID := acquireIndexLock()
+			release, ok, otherPID, err := acquireIndexLock()
+			if err != nil {
+				return nil, err
+			}
 			if ok {
 				return release, nil
 			}
@@ -228,7 +231,10 @@ func syncRun(ctx context.Context, args []string, doPull, doPush bool) error {
 	}
 	eng.Recheck = *recheck
 
-	release, ok, pid := acquireLockAt(syncLockPath())
+	release, ok, pid, err := acquireLockAt(syncLockPath())
+	if err != nil {
+		return err
+	}
 	if !ok {
 		if !*quiet {
 			fmt.Printf("another sync is running (pid %d) — skipping\n", pid)
@@ -408,7 +414,10 @@ func syncPurge(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	release, ok, pid := acquireLockAt(syncLockPath())
+	release, ok, pid, err := acquireLockAt(syncLockPath())
+	if err != nil {
+		return err
+	}
 	if !ok {
 		return fmt.Errorf("another sync is running (pid %d) — try again shortly", pid)
 	}

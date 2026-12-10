@@ -17,6 +17,7 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 
+	"github.com/ericmason/aii/internal/source/pi"
 	"github.com/ericmason/aii/internal/store"
 )
 
@@ -36,18 +37,23 @@ func registerTools(s *server.MCPServer, db *store.DB) {
 		mcp.NewTool("search",
 			mcp.WithDescription(
 				"Hybrid full-text search over every AI coding-agent transcript "+
-					"indexed locally (Claude Code, Codex, Cursor). Returns "+
+					"indexed locally (Claude Code, Codex, Cursor, pi, opencode, Gemini CLI, GitHub Copilot Chat, "+
+					"Aider, Cline, Roo Code). Returns "+
 					"sessions ranked by bm25 with up to 3 top excerpts each. "+
 					"Every excerpt carries a stable cite token of the form "+
 					"'<agent_code>/<short_uid>:<ordinal>' (e.g. cc/a1b2c3d4:42). "+
+					"short_uid is the shortest unique session-id prefix (8+ chars, "+
+					"regex ^(cc|cdx|cur|pi|oc|gem|cop|aid|cln|roo)/[0-9A-Za-z_-]{8,}:\\d+$); "+
+					"keep the agent code, which picks the session when two agents share an id. "+
 					"Pass that cite (or just the short_uid) to get_session to "+
 					"pull the exact surrounding messages. Agent codes: "+
-					"cc=claude_code, cdx=codex, cur=cursor."),
+					"cc=claude_code, cdx=codex, cur=cursor, pi=pi, oc=opencode, gem=gemini, cop=copilot, "+
+					"aid=aider, cln=cline, roo=roo_code."),
 			mcp.WithString("query",
 				mcp.Required(),
 				mcp.Description("Free-form query. Bare words become prefix terms; quote phrases for exact match.")),
 			mcp.WithString("agent",
-				mcp.Description("Filter by agent: cc, codex, or cursor. Empty = all.")),
+				mcp.Description("Filter by agent: cc, codex, cursor, pi, opencode, gemini, copilot, aider, cline, or roo. Empty = all.")),
 			mcp.WithString("workspace",
 				mcp.Description("Exact workspace path to restrict to.")),
 			mcp.WithString("role",
@@ -129,7 +135,7 @@ func registerTools(s *server.MCPServer, db *store.DB) {
 					"workspace, and message count. Pair with get_session to "+
 					"open any specific thread."),
 			mcp.WithString("agent",
-				mcp.Description("Filter by agent: cc, codex, or cursor. Empty = all.")),
+				mcp.Description("Filter by agent: cc, codex, cursor, pi, opencode, gemini, copilot, aider, cline, or roo. Empty = all.")),
 			mcp.WithString("workspace",
 				mcp.Description("Exact workspace path to restrict to.")),
 			mcp.WithString("since",
@@ -229,7 +235,7 @@ func makeSearchHandler(db *store.DB) server.ToolHandlerFunc {
 			rank := i + 1 + int(a.Offset)
 			for _, e := range r.Excerpts {
 				hits = append(hits, searchHit{
-					Cite:         fmt.Sprintf("%s/%s:%d", ShortAgent(r.Agent), ShortUID(r.SessionUID), e.Ordinal),
+					Cite:         fmt.Sprintf("%s/%s:%d", ShortAgent(r.Agent), ShortUID(db, r.SessionUID), e.Ordinal),
 					Agent:        r.Agent,
 					UID:          r.SessionUID,
 					Ordinal:      e.Ordinal,
@@ -303,7 +309,7 @@ func makeGetSessionHandler(db *store.DB) server.ToolHandlerFunc {
 		roleFilter, _ := raw["role"].(string)
 		maxMsgChars := intArg(raw, "max_msg_chars", 0)
 
-		sess, err := db.SessionByUIDAny(uid)
+		sess, err := pi.LookupSessionForAgent(db, RefAgent(sessionArg), uid)
 		if err != nil {
 			return mcp.NewToolResultErrorFromErr("lookup failed", err), nil
 		}
@@ -350,7 +356,7 @@ func makeGetSessionHandler(db *store.DB) server.ToolHandlerFunc {
 				content = content[:maxMsgChars] + "…[truncated]"
 			}
 			out = append(out, sessionRow{
-				Cite:    fmt.Sprintf("%s/%s:%d", ShortAgent(sess.Agent), ShortUID(sess.UID), r.Ordinal),
+				Cite:    fmt.Sprintf("%s/%s:%d", ShortAgent(sess.Agent), ShortUID(db, sess.UID), r.Ordinal),
 				Ordinal: r.Ordinal,
 				Role:    r.Role,
 				TS:      r.TS,
@@ -369,13 +375,13 @@ func makeGetSessionHandler(db *store.DB) server.ToolHandlerFunc {
 			"count":    len(out),
 			"messages": out,
 		}
-		return mcp.NewToolResultStructured(payload, renderFallbackSession(sess, out)), nil
+		return mcp.NewToolResultStructured(payload, renderFallbackSession(db, sess, out)), nil
 	}
 }
 
-func renderFallbackSession(s *store.Session, rows []sessionRow) string {
+func renderFallbackSession(db *store.DB, s *store.Session, rows []sessionRow) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s/%s — %s (%d messages)\n", ShortAgent(s.Agent), ShortUID(s.UID), s.Title, len(rows))
+	fmt.Fprintf(&b, "%s/%s — %s (%d messages)\n", ShortAgent(s.Agent), ShortUID(db, s.UID), s.Title, len(rows))
 	for _, r := range rows {
 		fmt.Fprintf(&b, "- %s [%s] %s\n", r.Cite, r.Role, oneLine(r.Content))
 	}
@@ -401,7 +407,7 @@ func makeRelatedHandler(db *store.DB) server.ToolHandlerFunc {
 		if uid == "" {
 			return mcp.NewToolResultError("session is required"), nil
 		}
-		src, err := db.SessionByUIDAny(uid)
+		src, err := pi.LookupSessionForAgent(db, RefAgent(a.Session), uid)
 		if err != nil {
 			return mcp.NewToolResultErrorFromErr("lookup failed", err), nil
 		}
@@ -451,7 +457,7 @@ func makeRelatedHandler(db *store.DB) server.ToolHandlerFunc {
 			rank := i + 1
 			for _, e := range r.Excerpts {
 				hits = append(hits, searchHit{
-					Cite:         fmt.Sprintf("%s/%s:%d", ShortAgent(r.Agent), ShortUID(r.SessionUID), e.Ordinal),
+					Cite:         fmt.Sprintf("%s/%s:%d", ShortAgent(r.Agent), ShortUID(db, r.SessionUID), e.Ordinal),
 					Agent:        r.Agent,
 					UID:          r.SessionUID,
 					Ordinal:      e.Ordinal,
@@ -475,7 +481,7 @@ func makeRelatedHandler(db *store.DB) server.ToolHandlerFunc {
 			"hits":       hits,
 		}
 		return mcp.NewToolResultStructured(payload,
-			fmt.Sprintf("related to %s (seed: %s) → %d sessions", ShortUID(src.UID), truncate(seed, 60), len(filtered))), nil
+			fmt.Sprintf("related to %s (seed: %s) → %d sessions", ShortUID(db, src.UID), truncate(seed, 60), len(filtered))), nil
 	}
 }
 
@@ -567,7 +573,7 @@ func makeListSessionsHandler(db *store.DB) server.ToolHandlerFunc {
 		out := make([]sessionItem, 0, len(items))
 		for _, s := range items {
 			out = append(out, sessionItem{
-				Cite:         fmt.Sprintf("%s/%s", ShortAgent(s.Agent), ShortUID(s.UID)),
+				Cite:         fmt.Sprintf("%s/%s", ShortAgent(s.Agent), ShortUID(db, s.UID)),
 				Agent:        s.Agent,
 				UID:          s.UID,
 				Title:        s.Title,

@@ -112,7 +112,15 @@ func apiSearch(db *store.DB, w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, results)
+	type hit struct {
+		store.Result
+		CiteUID string `json:"cite_uid"`
+	}
+	out := make([]hit, 0, len(results))
+	for _, r := range results {
+		out = append(out, hit{Result: r, CiteUID: db.CiteUID(r.SessionUID)})
+	}
+	writeJSON(w, out)
 }
 
 func apiSession(db *store.DB, w http.ResponseWriter, r *http.Request) {
@@ -121,7 +129,20 @@ func apiSession(db *store.DB, w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "missing uid", 400)
 		return
 	}
-	s, err := db.SessionByUIDAny(uid)
+	// The UI passes the row's agent so an id shared by two agents opens
+	// the row that was clicked.
+	var s *store.Session
+	var err error
+	if agent := r.URL.Query().Get("agent"); agent != "" {
+		s, err = db.SessionByUID(agent, uid)
+	} else {
+		s, err = db.SessionByUIDAny(uid)
+	}
+	var amb *store.AmbiguousUIDError
+	if errors.As(err, &amb) {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
 	if err != nil {
 		http.Error(w, err.Error(), 500)
 		return
@@ -216,6 +237,7 @@ func apiSessions(db *store.DB, w http.ResponseWriter, r *http.Request) {
 
 	type item struct {
 		UID          string `json:"uid"`
+		CiteUID      string `json:"cite_uid"`
 		Agent        string `json:"agent"`
 		Title        string `json:"title"`
 		Summary      string `json:"summary,omitempty"`
@@ -230,7 +252,7 @@ func apiSessions(db *store.DB, w http.ResponseWriter, r *http.Request) {
 	}{Total: total, Items: make([]item, 0, len(items))}
 	for _, s := range items {
 		out.Items = append(out.Items, item{
-			UID: s.UID, Agent: s.Agent, Title: s.Title, Summary: s.Summary,
+			UID: s.UID, CiteUID: db.CiteUID(s.UID), Agent: s.Agent, Title: s.Title, Summary: s.Summary,
 			Workspace: s.Workspace, StartedAt: s.StartedAt, EndedAt: s.EndedAt,
 			MessageCount: s.MessageCount,
 		})
@@ -268,6 +290,20 @@ func normalizeAgent(a string) string {
 		return "codex"
 	case "cursor":
 		return "cursor"
+	case "pi":
+		return "pi"
+	case "opencode", "oc":
+		return "opencode"
+	case "gemini", "gem":
+		return "gemini"
+	case "copilot", "cop":
+		return "copilot"
+	case "aider", "aid":
+		return "aider"
+	case "cline", "cln":
+		return "cline"
+	case "roo", "roo_code":
+		return "roo_code"
 	}
 	return a
 }

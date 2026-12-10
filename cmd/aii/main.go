@@ -1,5 +1,6 @@
 // Command aii indexes and searches local AI coding-agent transcripts
-// (Claude Code, Codex, Cursor) using a SQLite FTS5 database.
+// (Claude Code, Codex, Cursor, pi, opencode, Gemini CLI, GitHub Copilot Chat,
+// Aider, Cline, Roo Code) using a SQLite FTS5 database.
 package main
 
 import (
@@ -25,22 +26,29 @@ import (
 	"github.com/ericmason/aii/internal/indexer"
 	"github.com/ericmason/aii/internal/mcpserver"
 	"github.com/ericmason/aii/internal/source"
+	"github.com/ericmason/aii/internal/source/aider"
 	"github.com/ericmason/aii/internal/source/claudecode"
+	"github.com/ericmason/aii/internal/source/cline"
 	"github.com/ericmason/aii/internal/source/codex"
 	"github.com/ericmason/aii/internal/source/cursor"
+	"github.com/ericmason/aii/internal/source/copilot"
+	"github.com/ericmason/aii/internal/source/gemini"
+	"github.com/ericmason/aii/internal/source/opencode"
+	"github.com/ericmason/aii/internal/source/pi"
 	"github.com/ericmason/aii/internal/store"
 	"github.com/ericmason/aii/internal/tui"
 	"github.com/ericmason/aii/internal/web"
 )
 
-const aiiVersion = "0.5.1"
+const aiiVersion = "0.6.3"
 
 const usageText = `aii — search every AI chat you've had locally
 
 Usage:
-  aii index   [--source all|cc|codex|cursor] [--full] [--verbose]
-               [--no-redact] [--redact-sources]
-  aii search  <query> [--agent cc|codex|cursor] [--workspace DIR]
+  aii index   [--source all|cc|codex|cursor|pi|opencode|gemini|copilot|aider|cline|roo]
+               [--full] [--verbose] [--no-redact] [--redact-sources]
+  aii search  <query> [--agent cc|codex|cursor|pi|opencode|gemini|copilot|aider|cline|roo]
+                       [--workspace DIR]
                        [--since 7d|2026-01-01] [--limit 20]
                        [--json|--ndjson|--pretty | --format pretty|json|ndjson]
   aii sessions [--agent ..] [--workspace DIR] [--since 7d] [--until ..]
@@ -53,10 +61,14 @@ Usage:
   aii related <uid> [--limit 10] [--agent ..]  # find similar sessions
   aii mcp                                       # stdio MCP server for agent use
   aii stats
+  aii usage   [--since 30d|2026-01-01] [--until 2026-02-01] [--agent ..] [--workspace DIR]
+                [--by day|month|model|agent|workspace|session[,..]] [--limit N]
+                [--json|--ndjson|--pretty | --format pretty|json|ndjson]
   aii serve   [--addr 127.0.0.1:8723]
   aii ui      [--addr 127.0.0.1:8723]       # serve + open browser (alias: web)
   aii tui
   aii doctor
+  aii compact [--no-vacuum] [--quiet]       # merge the full-text indexes and shrink the file
   aii cron    install|uninstall|status|run  # schedule background indexing
   aii sync    [init|status|push|pull|purge] # E2E-encrypted sync via your own
                                             # storage (S3 or a synced folder)
@@ -95,6 +107,8 @@ func main() {
 		err = cmdShow(args)
 	case "stats":
 		err = cmdStats(args)
+	case "usage":
+		err = cmdUsage(args)
 	case "serve":
 		err = cmdServe(ctx, args)
 	case "ui", "web":
@@ -103,6 +117,8 @@ func main() {
 		err = cmdTUI(ctx, args)
 	case "doctor":
 		err = cmdDoctor()
+	case "compact":
+		err = cmdCompact(ctx, args)
 	case "related":
 		err = cmdRelated(args)
 	case "mcp":
@@ -137,7 +153,7 @@ func main() {
 
 func cmdIndex(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("index", flag.ExitOnError)
-	which := fs.String("source", "all", "all|cc|codex|cursor")
+	which := fs.String("source", "all", "all|cc|codex|cursor|pi|opencode|gemini|copilot|aider|cline|roo")
 	full := fs.Bool("full", false, "reindex from scratch")
 	verbose := fs.Bool("verbose", false, "log each session indexed")
 	quiet := fs.Bool("quiet", false, "suppress the summary line (used by background spawns)")
@@ -147,7 +163,13 @@ func cmdIndex(ctx context.Context, args []string) error {
 
 	// One indexer at a time. Cron + manual + background-spawned runs
 	// would otherwise contend on the single SQLite writer.
-	release, ok, otherPID := acquireIndexLock()
+	release, ok, otherPID, err := acquireIndexLock()
+	if err != nil {
+		// Not "someone else is indexing" — the lock itself could not be
+		// evaluated. Fail loudly, including under --quiet, so a
+		// scheduled run that can never index says why.
+		return fmt.Errorf("index lock: %w", err)
+	}
 	if !ok {
 		if !*quiet {
 			fmt.Printf("another indexer is running (pid %d); skipping\n", otherPID)
@@ -156,7 +178,15 @@ func cmdIndex(ctx context.Context, args []string) error {
 	}
 	defer release()
 
-	db, err := store.Open(store.DefaultPath())
+	// The scheduler appends every run's output to cron.log and never
+	// shortens it. Keep it inside its size cap before this run adds to
+	// it. Safe under the index lock: no other run is writing.
+	trimCronLog()
+
+	// OpenForIndex, not Open: the one-off rebuilds that scan every
+	// message belong to the process holding the index lock, where they
+	// cannot stall another writer. Query commands skip them.
+	db, err := store.OpenForIndex(store.DefaultPath())
 	if err != nil {
 		return err
 	}
@@ -177,23 +207,46 @@ func cmdIndex(ctx context.Context, args []string) error {
 		}
 	}
 
-	stats, err := indexer.Run(ctx, db, sources, indexer.Options{
+	stats, runErr := indexer.Run(ctx, db, sources, indexer.Options{
 		Full:    *full,
 		Verbose: *verbose,
 		Redact:  !*noRedact,
 	})
-	if err != nil {
-		return err
-	}
 	markIndexed()
 	if !*quiet {
-		fmt.Printf("indexed %d sessions, %d messages from %d sources in %s (%d errors)\n",
-			stats.SessionsTouch, stats.MessagesAdded, stats.Sources, stats.Duration.Truncate(time.Millisecond), stats.Errors)
+		fmt.Printf("indexed %d sessions, %d messages from %d sources in %s (%d errors, %d deferred)\n",
+			stats.SessionsTouch, stats.MessagesAdded, stats.Sources, stats.Duration.Truncate(time.Millisecond),
+			stats.Errors, stats.Deferred)
 	}
 
+	// A full run deletes and reinserts every message, and FTS5 keeps a
+	// deleted row's terms until a merge drops them, so without this the
+	// indexes would be left holding a second copy of the whole corpus.
+	// Merging here is safe: this process holds the index lock. It is
+	// also minutes of work on a large database, which is why it does
+	// not run on the incremental runs the scheduler makes every five
+	// minutes. A merge that fails is reported and does not fail the
+	// run, which indexed everything it was asked to.
+	if *full {
+		took, err := db.OptimizeFTS(ctx)
+		if err != nil {
+			log.Printf("merge full-text indexes: %v", err)
+		} else if !*quiet {
+			var total time.Duration
+			for _, d := range took {
+				total += d
+			}
+			fmt.Printf("merged the full-text indexes in %s; run `aii compact` to return the freed space to the filesystem\n",
+				total.Truncate(time.Millisecond))
+		}
+	}
+
+	// A reader can keep the log from being emptied. That costs disk
+	// space, not data, and the next run empties it, so an index run
+	// says so and still reports what it indexed.
 	if *verbose {
 		t := time.Now()
-		if _, err := db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+		if err := db.CheckpointTruncate(ctx); err != nil {
 			log.Printf("checkpoint: %v", err)
 		} else {
 			log.Printf("checkpoint: %s", time.Since(t).Truncate(time.Millisecond))
@@ -204,10 +257,12 @@ func cmdIndex(ctx context.Context, args []string) error {
 		} else {
 			log.Printf("analyze: %s", time.Since(t).Truncate(time.Millisecond))
 		}
-	} else {
-		db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+	} else if err := db.CheckpointTruncate(ctx); err != nil {
+		log.Printf("checkpoint: %v", err)
 	}
-	return nil
+	// Checkpoint first, then report: a run with deferred batches exits
+	// non-zero, and leaving the WAL unchecked would compound it.
+	return runErr
 }
 
 func selectSources(which string) ([]source.Source, error) {
@@ -216,12 +271,28 @@ func selectSources(which string) ([]source.Source, error) {
 	switch which {
 	case "all":
 		add(claudecode.New()); add(codex.New()); add(cursor.New())
+		add(pi.New()); add(opencode.New()); add(gemini.New()); add(copilot.New())
+		add(aider.New()); add(cline.New()); add(cline.NewRooCode())
 	case "cc", "claude_code", "claude":
 		add(claudecode.New())
 	case "codex":
 		add(codex.New())
 	case "cursor":
 		add(cursor.New())
+	case "pi":
+		add(pi.New())
+	case "opencode", "oc":
+		add(opencode.New())
+	case "gemini", "gem":
+		add(gemini.New())
+	case "copilot", "cop":
+		add(copilot.New())
+	case "aider", "aid":
+		add(aider.New())
+	case "cline", "cln":
+		add(cline.New())
+	case "roo", "roo_code":
+		add(cline.NewRooCode())
 	default:
 		return nil, fmt.Errorf("unknown --source %q", which)
 	}
@@ -232,7 +303,7 @@ func selectSources(which string) ([]source.Source, error) {
 
 func cmdSearch(args []string) error {
 	fs := flag.NewFlagSet("search", flag.ExitOnError)
-	agent := fs.String("agent", "", "cc|codex|cursor")
+	agent := fs.String("agent", "", "cc|codex|cursor|pi|opencode|gemini|copilot|aider|cline|roo")
 	workspace := fs.String("workspace", "", "exact workspace path")
 	role := fs.String("role", "", "user|assistant|tool|thinking")
 	since := fs.String("since", "", "7d | 2026-01-01")
@@ -262,6 +333,7 @@ func cmdSearch(args []string) error {
 		return err
 	}
 	defer db.Close()
+	citeDB = db
 
 	results, err := db.Search(store.Query{
 		Text:      q,
@@ -502,7 +574,7 @@ func pluralS(n int) string {
 // search: pretty on a TTY, ndjson when piped, with the same flags.
 func cmdSessions(args []string) error {
 	fs := flag.NewFlagSet("sessions", flag.ExitOnError)
-	agent := fs.String("agent", "", "cc|codex|cursor")
+	agent := fs.String("agent", "", "cc|codex|cursor|pi|opencode|gemini|copilot|aider|cline|roo")
 	workspace := fs.String("workspace", "", "exact workspace path")
 	since := fs.String("since", "", "7d | 2026-01-01")
 	until := fs.String("until", "", "7d | 2026-01-01 — upper bound on session time")
@@ -534,6 +606,7 @@ func cmdSessions(args []string) error {
 		return err
 	}
 	defer db.Close()
+	citeDB = db
 
 	items, err := db.ListSessions(store.SessionFilter{
 		Agent:        normalizeAgent(*agent),
@@ -663,7 +736,7 @@ func cmdAsk(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("ask", flag.ExitOnError)
 	k := fs.Int("k", 6, "number of sessions to retrieve")
 	contextN := fs.Int("context", 2, "messages of context to include around each hit (±N)")
-	agent := fs.String("agent", "", "cc|codex|cursor")
+	agent := fs.String("agent", "", "cc|codex|cursor|pi|opencode|gemini|copilot|aider|cline|roo")
 	workspace := fs.String("workspace", "", "exact workspace path")
 	since := fs.String("since", "", "7d | 2026-01-01")
 	cmdStr := fs.String("cmd", "", "LLM command to pipe the prompt into (default: $AII_ASK_CMD or `claude -p`)")
@@ -688,6 +761,7 @@ func cmdAsk(ctx context.Context, args []string) error {
 		return err
 	}
 	defer db.Close()
+	citeDB = db
 
 	results, err := db.Search(store.Query{
 		Text:      question,
@@ -749,7 +823,7 @@ func cmdAsk(ctx context.Context, args []string) error {
 // the model sees both question and answer, not just the matching line.
 func buildAskPrompt(db *store.DB, question string, results []store.Result, contextN, maxChars int) (string, []string, error) {
 	var b strings.Builder
-	b.WriteString("You are helping the user recall details from their own past conversations with AI coding agents (Claude Code, Codex, Cursor).\n")
+	b.WriteString("You are helping the user recall details from their own past conversations with AI coding agents (Claude Code, Codex, Cursor, pi, opencode, Gemini CLI, GitHub Copilot Chat, Aider, Cline, Roo Code).\n")
 	b.WriteString("Answer the user's question using ONLY the transcript excerpts below. If the excerpts don't contain the answer, say so plainly — do not invent.\n")
 	b.WriteString("Cite sources inline as [uid:ordinal] (e.g. [7a3f2b1c:42]). Prefer concrete details (commands run, file paths, exact error text) over paraphrase.\n\n")
 	b.WriteString("--- transcript excerpts ---\n\n")
@@ -851,6 +925,7 @@ func cmdShow(args []string) error {
 		return err
 	}
 	defer db.Close()
+	citeDB = db
 
 	ws := resolveWorkspaceFlag(*workspace)
 	if ws != "" && !*last {
@@ -882,7 +957,7 @@ func cmdShow(args []string) error {
 		if ordFromCite >= 0 && *around < 0 && *from < 0 && *to < 0 {
 			*around = ordFromCite
 		}
-		session, err = db.SessionByUIDAny(uid)
+		session, err = pi.LookupSessionForAgent(db, mcpserver.RefAgent(fs.Arg(0)), uid)
 	}
 	if err != nil {
 		return err
@@ -1158,7 +1233,7 @@ func max(a, b int) int {
 // hybrid search with the source session filtered out.
 func cmdRelated(args []string) error {
 	fs := flag.NewFlagSet("related", flag.ExitOnError)
-	agent := fs.String("agent", "", "cc|codex|cursor")
+	agent := fs.String("agent", "", "cc|codex|cursor|pi|opencode|gemini|copilot|aider|cline|roo")
 	since := fs.String("since", "", "7d | 2026-01-01")
 	limit := fs.Int("limit", 10, "max results")
 	jsonOut := fs.Bool("json", false, "emit a single JSON array")
@@ -1179,9 +1254,10 @@ func cmdRelated(args []string) error {
 		return err
 	}
 	defer db.Close()
+	citeDB = db
 
 	uid, _ := parseSessionRef(fs.Arg(0))
-	src, err := db.SessionByUIDAny(uid)
+	src, err := pi.LookupSessionForAgent(db, mcpserver.RefAgent(fs.Arg(0)), uid)
 	if err != nil {
 		return err
 	}
@@ -1321,15 +1397,16 @@ func cmdHelpJSON() error {
 		Binary:          "aii",
 		DBPath:          store.DefaultPath(),
 		CiteTokenFormat: "<agent_code>/<short_uid>:<ordinal>",
-		CiteTokenExpr:   `^(cc|cdx|cur)/[0-9a-f]{8}:\d+$`,
-		AgentCodes:      []string{"cc", "cdx", "cur"},
+		CiteTokenExpr:   `^(cc|cdx|cur|pi|oc|gem|cop|aid|cln|roo)/[0-9A-Za-z_-]{8,}:\d+$`,
+		AgentCodes:      []string{"cc", "cdx", "cur", "pi", "oc", "gem", "cop", "aid", "cln", "roo"},
 		Roles:           []string{"user", "assistant", "thinking", "tool"},
 		SinceFormats:    []string{"7d", "24h", "30m", "1w", "2026-01-01", "RFC3339"},
 		OutputModes:     []string{"pretty", "json", "ndjson"},
-		Env: []string{"AII_DB", "AII_AGENT", "AII_ASK_CMD", "NO_COLOR", "FORCE_COLOR",
+		Env: []string{"AII_DB", "AII_AGENT", "AII_ASK_CMD", "AII_AIDER_ROOTS", "NO_COLOR", "FORCE_COLOR",
 			"AII_SYNC_PASSPHRASE", "AII_SYNC_S3_ACCESS_KEY_ID", "AII_SYNC_S3_SECRET_ACCESS_KEY"},
 		Commands: []cmdInfo{
-			{"index", "Scan agent directories and update the FTS index", "aii index [--source all|cc|codex|cursor] [--full] [--verbose] [--no-redact] [--redact-sources]", []flagInfo{
+			{"index", "Scan agent directories and update the FTS index", "aii index [--source all|cc|codex|cursor|pi|opencode|gemini|copilot|aider|cline|roo] [--full] [--verbose] [--no-redact] [--redact-sources]", []flagInfo{
+				{"--full", "", "wipe index state and reindex every transcript, then merge the full-text indexes so they do not keep the text the reindex replaced; run `aii compact` afterwards to return that space to the filesystem"},
 				{"--no-redact", "", "disable the default pass that scrubs API keys, tokens, and PEM blocks from indexed content"},
 				{"--redact-sources", "", "also rewrite the original JSONL transcripts in place with redacted content (destructive; JSONL sources only)"},
 			}},
@@ -1360,7 +1437,18 @@ func cmdHelpJSON() error {
 			{"ask", "Retrieve top-k transcripts and pipe a grounded prompt into an LLM CLI", "aii ask <question> [--k 6] [--context 2] [--cmd \"claude -p\"] [--dry-run] [--show-sources]", nil},
 			{"related", "Find sessions covering similar ground to the given uid", "aii related <uid> [--limit 10] [--agent ..] [--since ..]", nil},
 			{"stats", "Row counts by agent + latest session timestamp", "aii stats", nil},
+			{"usage", "Token usage (input, output, cache write, cache read) recorded at index time, grouped by day, month, model, agent, workspace, or session. Usage stays in the index after the agent deletes its transcript.", "aii usage [--since ..] [--until ..] [--agent ..] [--workspace ..] [--by day|month|model|agent|workspace|session[,..]] [--limit N] [--json|--ndjson|--pretty | --format pretty|json|ndjson]", []flagInfo{
+				{"--since", "", "first day or time to include (30d, 2026-01-01); a bare date is local midnight"},
+				{"--until", "", "last day to include (a bare date includes that whole local day) or an exclusive time"},
+				{"--by", "day", "comma-separated grouping keys: day, month, model, agent, workspace, session (days and months are local time)"},
+				{"--limit", "0", "max rows (0 = all); with a non-time grouping, rows are sorted by total tokens, largest first"},
+				{"--format", "", "pretty|json|ndjson — alternative spelling of --pretty/--json/--ndjson"},
+			}},
 			{"doctor", "Print DB path, source paths, and per-agent counts", "aii doctor", nil},
+			{"compact", "Merge the full-text indexes and rewrite the database without the pages that merge frees. Takes the index lock and can run for minutes on a large database; VACUUM can also need up to twice the size of the database in free disk space, part of it in the temporary directory, which may be on another volume.", "aii compact [--no-vacuum] [--quiet]", []flagInfo{
+				{"--no-vacuum", "", "merge the full-text indexes but skip the rewrite, leaving the freed pages inside the file for later writes to reuse"},
+				{"--quiet", "", "suppress the per-step lines"},
+			}},
 			{"serve", "HTTP UI bound to localhost", "aii serve [--addr 127.0.0.1:8723]", nil},
 			{"ui", "Serve + open browser (alias: web)", "aii ui [--addr 127.0.0.1:8723]", nil},
 			{"tui", "Two-pane bubbletea search UI", "aii tui", nil},
@@ -1502,6 +1590,13 @@ func cmdDoctor() error {
 	fmt.Printf("  claude_code  %s/.claude/projects\n", home)
 	fmt.Printf("  codex        %s/.codex/sessions (+ history.jsonl)\n", home)
 	fmt.Printf("  cursor       %s/Library/Application Support/Cursor/User/{workspaceStorage,globalStorage}/\n", home)
+	fmt.Printf("  pi           %s\n", pi.DefaultRoot())
+	fmt.Printf("  opencode     %s/opencode*.db\n", opencode.DefaultDataDir())
+	fmt.Printf("  gemini       %s\n", strings.Join(gemini.DefaultRoots(), ", "))
+	fmt.Printf("  copilot      %s\n", strings.Join(copilot.DefaultUserDirs(), ", "))
+	fmt.Printf("  aider        <project>/.aider.chat.history.md (known workspaces + $%s)\n", aider.RootsEnv)
+	fmt.Printf("  cline        %s/{sessions,tasks} + VS Code globalStorage/saoudrizwan.claude-dev/tasks\n", cline.DataDir())
+	fmt.Printf("  roo_code     VS Code globalStorage/rooveterinaryinc.roo-cline/tasks + %s/.vscode-mock/global-storage/tasks\n", home)
 
 	if err == nil {
 		db, err := store.Open(dbPath)
@@ -1580,6 +1675,20 @@ func normalizeAgent(a string) string {
 		return "codex"
 	case "cursor":
 		return "cursor"
+	case "pi":
+		return "pi"
+	case "opencode", "oc":
+		return "opencode"
+	case "gemini", "gem":
+		return "gemini"
+	case "copilot", "cop":
+		return "copilot"
+	case "aider", "aid":
+		return "aider"
+	case "cline", "cln":
+		return "cline"
+	case "roo", "roo_code":
+		return "roo_code"
 	default:
 		return a
 	}
@@ -1593,18 +1702,29 @@ func shortAgent(a string) string {
 		return "cdx"
 	case "cursor":
 		return "cur"
+	case "opencode":
+		return "oc"
+	case "gemini":
+		return "gem"
+	case "copilot":
+		return "cop"
+	case "aider":
+		return "aid"
+	case "cline":
+		return "cln"
+	case "roo_code":
+		return "roo"
 	}
 	return a
 }
 
-func shortUID(uid string) string {
-	if len(uid) <= 8 {
-		return uid
-	}
-	return uid[:8]
-}
+// citeDB is the index the current command opened. shortUID uses it to
+// print the shortest unambiguous id prefix in cite tokens.
+var citeDB *store.DB
 
-// parseSessionRef accepts a bare uid (full or 8-char short) or a cite
+func shortUID(uid string) string { return citeDB.CiteUID(uid) }
+
+// parseSessionRef accepts a bare uid (full or any unique prefix) or a cite
 // token like "cc/abc12345:42" and returns (uid, ordinal). Ordinal is
 // -1 when the ref didn't carry one. The agent prefix is informational
 // only — SessionByUIDAny looks up by uid.
@@ -1616,6 +1736,8 @@ func parseSessionRef(ref string) (string, int) {
 	if i := strings.Index(ref, "/"); i >= 0 {
 		ref = ref[i+1:]
 	}
+	// opencode prints session ids as ses_<id>; the index stores <id>.
+	ref = opencode.SessionUID(ref)
 	ordinal := -1
 	if i := strings.LastIndex(ref, ":"); i >= 0 {
 		if n, err := strconv.Atoi(ref[i+1:]); err == nil {

@@ -15,7 +15,9 @@ package main
 // tagged with a marker comment so we can find/remove it idempotently.
 
 import (
+	"bytes"
 	"context"
+	"encoding/xml"
 	"errors"
 	"flag"
 	"fmt"
@@ -90,6 +92,84 @@ func humanDuration(d time.Duration) string {
 		return fmt.Sprintf("%dh", int(d.Hours()))
 	}
 	return fmt.Sprintf("%dd", int(d.Hours()/24))
+}
+
+// Bounds for the scheduler's log file. The scheduler appends to
+// cron.log on every run and nothing else ever shortens it, so the
+// indexer trims it itself: once the file passes cronLogMaxBytes, the
+// last cronLogKeepBytes are kept and everything older is dropped.
+const (
+	cronLogMaxBytes  = 8 << 20 // trim once the log passes 8 MiB
+	cronLogKeepBytes = 1 << 20 // retain the last 1 MiB
+)
+
+// cronLogPath is where both the LaunchAgent and the crontab line send
+// the indexer's output.
+func cronLogPath() string { return filepath.Join(dataDir(), "cron.log") }
+
+// trimCronLog keeps the scheduler's log under its size cap. It is a
+// no-op when the log is missing or still small.
+func trimCronLog() {
+	if _, err := trimLogFile(cronLogPath(), cronLogMaxBytes, cronLogKeepBytes); err != nil {
+		fmt.Fprintf(os.Stderr, "trim cron log: %v\n", err)
+	}
+}
+
+// trimLogFile drops everything but the last keepBytes of path once the
+// file grows past maxBytes, and reports whether it trimmed.
+//
+// The file is rewritten in place rather than renamed, because the
+// process doing the trimming is usually the one whose stdout the
+// scheduler already pointed at this file. Both launchd and a crontab
+// `>>` redirect open it in append mode, so writes that follow the trim
+// land at the new end of the file. Trimming starts at the first line
+// boundary inside the retained tail, so the log never begins with half
+// a line.
+func trimLogFile(path string, maxBytes, keepBytes int64) (bool, error) {
+	if keepBytes >= maxBytes {
+		return false, fmt.Errorf("keepBytes (%d) must be below maxBytes (%d)", keepBytes, maxBytes)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	size := info.Size()
+	if size <= maxBytes {
+		return false, nil
+	}
+
+	f, err := os.OpenFile(path, os.O_RDWR, 0o644)
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+
+	tail := make([]byte, keepBytes)
+	if _, err := f.ReadAt(tail, size-keepBytes); err != nil {
+		return false, err
+	}
+	if i := bytes.IndexByte(tail, '\n'); i >= 0 {
+		tail = tail[i+1:]
+	}
+
+	header := fmt.Sprintf("--- aii trimmed this log on %s: dropped %d bytes written before this point ---\n",
+		time.Now().Format("2006-01-02 15:04:05"), size-int64(len(tail)))
+	out := append([]byte(header), tail...)
+
+	// Write before truncating, so a crash mid-trim leaves a longer file
+	// rather than a shorter one. A crash between the two calls can still
+	// leave one torn line where the new tail meets the old content; the
+	// next run trims again and the log is only a log.
+	if _, err := f.WriteAt(out, 0); err != nil {
+		return false, err
+	}
+	if err := f.Truncate(int64(len(out))); err != nil {
+		return false, err
+	}
+	return true, f.Sync()
 }
 
 const (
@@ -198,11 +278,18 @@ func cronStatus() error {
 	} else {
 		fmt.Println("Last:  (never — no stamp file)")
 	}
-	if locked, pid := indexLocked(); locked {
-		fmt.Printf("Lock:  held by pid %d (indexer running now)\n", pid)
+	if runtime.GOOS == "windows" {
+		// The Task Scheduler action has no redirect, so there is no log
+		// file to report; Task Scheduler keeps its own run history.
+		fmt.Println("Log:   none (Task Scheduler keeps the run history; see Event Viewer)")
+	} else if info, err := os.Stat(cronLogPath()); err == nil {
+		fmt.Printf("Log:   %s (%.1f MiB, trimmed to %d MiB past %d MiB)\n",
+			cronLogPath(), float64(info.Size())/(1<<20),
+			cronLogKeepBytes/(1<<20), cronLogMaxBytes/(1<<20))
 	} else {
-		fmt.Println("Lock:  free")
+		fmt.Printf("Log:   %s (none yet)\n", cronLogPath())
 	}
+	fmt.Println(lockStatusLine())
 	switch runtime.GOOS {
 	case "darwin":
 		return statusLaunchd()
@@ -211,6 +298,21 @@ func cronStatus() error {
 	default:
 		return statusCrontab()
 	}
+}
+
+// lockStatusLine is the `aii cron status` line for the index lock. A
+// lock state that cannot be read is its own answer — neither held nor
+// free — so a filesystem that cannot lock reads as a problem to fix
+// rather than an idle indexer.
+func lockStatusLine() string {
+	locked, pid, err := indexLocked()
+	switch {
+	case err != nil:
+		return fmt.Sprintf("Lock:  unknown (%v)", err)
+	case locked:
+		return fmt.Sprintf("Lock:  held by pid %d (indexer running now)", pid)
+	}
+	return "Lock:  free"
 }
 
 // cronInstallStatus reports whether a scheduler entry is registered
@@ -250,7 +352,7 @@ func installLaunchd(exe string, intervalSeconds int, schedArgs []string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
-	plist := buildLaunchdPlist(exe, intervalSeconds, schedArgs)
+	plist := buildLaunchdPlist(exe, intervalSeconds, schedArgs...)
 	if err := os.WriteFile(path, []byte(plist), 0o644); err != nil {
 		return err
 	}
@@ -304,14 +406,68 @@ func statusLaunchd() error {
 	return nil
 }
 
+// defaultSchedArgs is the command a scheduled job runs when the caller
+// names none: plain indexing. `aii cron install --sync` passes
+// `cron run --sync` instead.
+var defaultSchedArgs = []string{"index", "--quiet"}
+
+// schedArgsOrDefault returns schedArgs, or defaultSchedArgs when empty.
+func schedArgsOrDefault(schedArgs []string) []string {
+	if len(schedArgs) == 0 {
+		return defaultSchedArgs
+	}
+	return schedArgs
+}
+
+// dbEnvOverride returns the AII_DB value the scheduled job has to
+// inherit, or "" when the installer is using the default DB. Everything
+// about a scheduled run is derived from the DB path: which database it
+// indexes, and which cron.log it writes and trims. The installer reads
+// that path from AII_DB, so the job has to see the same value.
+//
+// The value is made absolute. A scheduled job runs from a different
+// directory than the install did — launchd starts from / and cron from
+// $HOME — so a relative AII_DB passed through as typed would point the
+// job at a different database, or at none.
+func dbEnvOverride() string {
+	db := os.Getenv("AII_DB")
+	if db == "" {
+		return ""
+	}
+	abs, err := filepath.Abs(db)
+	if err != nil {
+		return db
+	}
+	return abs
+}
+
+// xmlString escapes s for use inside a plist <string> element.
+func xmlString(s string) string {
+	var b bytes.Buffer
+	_ = xml.EscapeText(&b, []byte(s))
+	return b.String()
+}
+
 // buildLaunchdPlist composes a minimal LaunchAgent that runs the
-// scheduled aii command every intervalSeconds. Output goes to a log
-// file next to the DB so you can `tail -f` it if something looks off.
-func buildLaunchdPlist(exe string, intervalSeconds int, schedArgs []string) string {
-	logPath := filepath.Join(dataDir(), "cron.log")
+// scheduled aii command (schedArgs, `index --quiet` when omitted) every
+// intervalSeconds. Output goes to a log file next to the DB so you can
+// `tail -f` it if something looks off. When the installer runs with
+// AII_DB set, the plist passes that same value to the job through
+// EnvironmentVariables.
+func buildLaunchdPlist(exe string, intervalSeconds int, schedArgs ...string) string {
+	logPath := cronLogPath()
 	var argXML strings.Builder
-	for _, a := range append([]string{exe}, schedArgs...) {
-		fmt.Fprintf(&argXML, "    <string>%s</string>\n", a)
+	for _, a := range append([]string{exe}, schedArgsOrDefault(schedArgs)...) {
+		fmt.Fprintf(&argXML, "    <string>%s</string>\n", xmlString(a))
+	}
+	env := ""
+	if db := dbEnvOverride(); db != "" {
+		env = fmt.Sprintf(`  <key>EnvironmentVariables</key>
+  <dict>
+    <key>AII_DB</key>
+    <string>%s</string>
+  </dict>
+`, xmlString(db))
 	}
 	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -326,16 +482,57 @@ func buildLaunchdPlist(exe string, intervalSeconds int, schedArgs []string) stri
   <integer>%d</integer>
   <key>RunAtLoad</key>
   <true/>
-  <key>StandardOutPath</key>
+%s  <key>StandardOutPath</key>
   <string>%s</string>
   <key>StandardErrorPath</key>
   <string>%s</string>
 </dict>
 </plist>
-`, launchdLabel, argXML.String(), intervalSeconds, logPath, logPath)
+`, launchdLabel, argXML.String(), intervalSeconds, env, xmlString(logPath), xmlString(logPath))
 }
 
 // --- schtasks (Windows) ------------------------------------------------
+
+// schtasksTRMaxChars is the documented limit on the /TR command string:
+// "The path name must not exceed 262 characters."
+// https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/schtasks-create
+const schtasksTRMaxChars = 262
+
+// schtasksAction builds the command string for schtasks /TR. /TR takes
+// a single command, so the exe is quoted for paths with spaces (e.g.
+// "C:\Program Files\aii\aii.exe"). With a db path, the command runs
+// through `cmd /c` so the task can set AII_DB first; `set "NAME=value"`
+// keeps the value's spaces and trailing characters out of the variable
+// name and is safe for paths that contain `&` or `(`.
+//
+// Two things make a command unusable rather than merely ugly, so both
+// are errors instead of a schedule that silently misbehaves:
+//
+//   - A `%` in the DB path. cmd expands `%NAME%` inside double quotes
+//     too, and there is no escape for `%` on a cmd command line, only
+//     in a batch file. Such a path would reach the indexer mangled.
+//   - A command past the documented /TR length. schtasks truncates or
+//     rejects it, and a truncated command is a task that cannot run.
+//
+// schedArgs is the aii command to run, `index --quiet` when omitted.
+func schtasksAction(exe, db string, schedArgs ...string) (string, error) {
+	args := strings.Join(schedArgsOrDefault(schedArgs), " ")
+	if db == "" {
+		return withinTRLimit(fmt.Sprintf(`"%s" %s`, exe, args))
+	}
+	if strings.Contains(db, "%") {
+		return "", fmt.Errorf("AII_DB path %q contains %%, which cmd would expand as a variable; move the database to a path without %%", db)
+	}
+	return withinTRLimit(fmt.Sprintf(`cmd /c set "AII_DB=%s" && "%s" %s`, db, exe, args))
+}
+
+func withinTRLimit(action string) (string, error) {
+	if len(action) > schtasksTRMaxChars {
+		return "", fmt.Errorf("scheduled command is %d characters, over the %d schtasks allows for /TR: %s",
+			len(action), schtasksTRMaxChars, action)
+	}
+	return action, nil
+}
 
 // installSchtasks registers a Task Scheduler task that runs
 // `aii index --quiet` every N minutes. schtasks /SC MINUTE caps /MO at
@@ -351,9 +548,10 @@ func installSchtasks(exe string, intervalSeconds int, schedArgs []string) error 
 		fmt.Fprintf(os.Stderr, "warning: %dm exceeds schtasks /SC MINUTE cap; capping at %dm\n", mins, schtasksMaxMinute)
 		mins = schtasksMaxMinute
 	}
-	// /TR takes a single command string. Quote the exe so paths with
-	// spaces (e.g. "C:\Program Files\aii\aii.exe") parse correctly.
-	action := fmt.Sprintf(`"%s" %s`, exe, strings.Join(schedArgs, " "))
+	action, err := schtasksAction(exe, dbEnvOverride(), schedArgs...)
+	if err != nil {
+		return err
+	}
 	out, err := exec.Command("schtasks",
 		"/Create", "/F",
 		"/SC", "MINUTE",
@@ -406,7 +604,7 @@ func installCrontab(exe string, intervalSeconds int, schedArgs []string) error {
 		return err
 	}
 	cleaned := stripAiiCronLines(cur)
-	line, err := cronLine(exe, intervalSeconds, schedArgs)
+	line, err := cronLine(exe, intervalSeconds, schedArgs...)
 	if err != nil {
 		return err
 	}
@@ -485,28 +683,53 @@ func stripAiiCronLines(s string) string {
 	return strings.Join(out, "\n")
 }
 
+// shellQuote wraps s in single quotes for /bin/sh, which is what cron
+// runs the command with. A `%` in a crontab command means newline, so
+// it is escaped too.
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(strings.ReplaceAll(s, "'", `'\''`), "%", `\%`) + "'"
+}
+
+// cronEnvPrefix returns the shell assignment that hands the job the
+// installer's AII_DB, with a trailing space, or "" on a default DB.
+func cronEnvPrefix() string {
+	db := dbEnvOverride()
+	if db == "" {
+		return ""
+	}
+	return "AII_DB=" + shellQuote(db) + " "
+}
+
 // cronLine produces a 5-field crontab spec (m h dom mon dow) that runs
 // the indexer at the requested interval. Sub-minute intervals can't be
 // expressed in classic cron, so we round up to 1 minute and warn.
-func cronLine(exe string, intervalSeconds int, schedArgs []string) (string, error) {
+func cronLine(exe string, intervalSeconds int, schedArgs ...string) (string, error) {
 	mins := intervalSeconds / 60
 	if mins < 1 {
 		fmt.Fprintln(os.Stderr, "warning: cron can't go sub-minute; rounding to */1 * * * *")
 		mins = 1
 	}
-	logPath := filepath.Join(dataDir(), "cron.log")
+	// Every path in the line goes through shellQuote: a space, an
+	// apostrophe, or a `%` in the binary's path or the log's path breaks
+	// the line the same way one in the DB path would.
+	logPath := shellQuote(cronLogPath())
+	quotedExe := shellQuote(exe)
+	env := cronEnvPrefix()
+	// schedArgs are fixed words from this package, not user input, so
+	// they go in unquoted.
+	args := strings.Join(schedArgsOrDefault(schedArgs), " ")
 	if mins == 1 {
-		return fmt.Sprintf("* * * * * %s %s >> %s 2>&1", exe, strings.Join(schedArgs, " "), logPath), nil
+		return fmt.Sprintf("* * * * * %s%s %s >> %s 2>&1", env, quotedExe, args, logPath), nil
 	}
 	if 60%mins == 0 {
-		return fmt.Sprintf("*/%d * * * * %s %s >> %s 2>&1", mins, exe, strings.Join(schedArgs, " "), logPath), nil
+		return fmt.Sprintf("*/%d * * * * %s%s %s >> %s 2>&1", mins, env, quotedExe, args, logPath), nil
 	}
 	// Non-divisor of 60 (e.g. 7m): use closest divisor that doesn't lie
 	// about cadence. Cron's */N skips the 60-min boundary, which is fine
 	// for "occasional indexing" — pick the nearest divisor.
 	chosen := nearestDivisor(60, mins)
 	fmt.Fprintf(os.Stderr, "warning: %dm doesn't divide 60 — using */%d for an even cadence\n", mins, chosen)
-	return fmt.Sprintf("*/%d * * * * %s %s >> %s 2>&1", chosen, exe, strings.Join(schedArgs, " "), logPath), nil
+	return fmt.Sprintf("*/%d * * * * %s%s %s >> %s 2>&1", chosen, env, quotedExe, args, logPath), nil
 }
 
 func nearestDivisor(n, target int) int {

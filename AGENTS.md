@@ -14,7 +14,7 @@ If you're a human, read `README.md` instead.
 ## 1. Using `aii` as an agent
 
 `aii` is a local SQLite FTS index over your user's Claude Code / Codex
-/ Cursor transcripts. You can query it to recover context the user
+/ Cursor / pi / opencode / Gemini CLI / GitHub Copilot Chat / Aider / Cline / Roo Code transcripts. You can query it to recover context the user
 expects you to "remember" — prior decisions, commands run, error
 messages seen, implementations discussed.
 
@@ -69,11 +69,13 @@ state across lines.
 <agent_code>/<short_uid>:<ordinal>    e.g.  cc/32e869ac:319
 ```
 
-- `agent_code` ∈ {`cc`, `cdx`, `cur`}
-- `short_uid` = first 8 chars of the session UUID
+- `agent_code` ∈ {`cc`, `cdx`, `cur`, `pi`, `oc`, `gem`, `cop`, `aid`, `cln`, `roo`} (Claude Code, Codex, Cursor, pi, opencode, Gemini CLI, Copilot Chat, Aider, Cline, Roo Code)
+- `short_uid` = shortest unique prefix, at least 8 chars, of the stored session uid (`store.CiteUID`). For opencode the stored uid drops the `ses_` prefix; for pi it starts with the id's last group, because pi's UUIDv7 ids start with a timestamp. Cline and Roo Code store the task ID as is; it starts with a timestamp, so tasks started close together get longer short ids.
 - `ordinal` = 0-indexed position within the session
 
-Regex: `^(cc|cdx|cur)/[0-9a-f]{8}:\d+$`
+Regex: `^(cc|cdx|cur|pi|oc|gem|cop|aid|cln|roo)/[0-9A-Za-z_-]{8,}:\d+$`
+
+Lookup (`store.SessionByRef`) prefers an exact id, then an exact id ignoring ASCII case, then an id prefix ignoring ASCII case. The token's agent code scopes the lookup first, so two agents' sessions that share an id stay reachable. A ref that still matches several sessions returns `*store.AmbiguousUIDError`; never pick one of its candidates.
 
 **When you cite a claim to the user, use this token.** It's
 copy-pasteable, unambiguous, and round-trips to `get_session` /
@@ -146,9 +148,98 @@ go build -o /tmp/aii ./cmd/aii          # binary
 go vet ./...                            # static check
 ```
 
-There's no test suite yet; validate with live smoke tests against
-`~/.local/share/aii/aii.db`. Install to `~/.local/bin/aii` after
-changes.
+```sh
+go test ./...                           # parser fixtures and CLI unit tests
+```
+
+Tests cover the source parsers and parts of the CLI. Back them with a
+live smoke test against a *copy* of `~/.local/share/aii/aii.db`
+(`AII_DB=/path/to/copy aii index`), never the real one. Install to
+`~/.local/bin/aii` after changes.
+
+### Logging from a source
+
+A source's scan walks thousands of items on every scheduled run, so a
+line per item fills the scheduler's log forever. Log expected per-item
+outcomes — a skipped record, a store the parser already counts in its
+summary — through `logx.Verbosef`, which prints only under
+`aii index --verbose`. Keep `log.Printf` for real errors and for the
+one summary line a source writes per scan, and count every item in
+that summary so a reader can tell nothing went missing.
+
+Quiet one named condition, never a whole error path. A helper that
+returns both "this record is empty" and "this database is locked" has
+to tell them apart for you: give the expected case a sentinel error,
+match it with `errors.Is`, and let everything else print. Reading the
+error's text is not telling them apart — check the catalog, the file,
+or whatever states the condition directly. `errEmptyValue` and
+`errNoItemTable` in `internal/source/cursor/cursor.go` are the
+examples.
+
+### The index lock
+
+One indexer runs at a time, and `aii compact` counts as one because it
+is the other command that writes. `acquireIndexLock` in `cmd/aii/autoindex.go`
+holds an exclusive advisory lock on `.index.lock` (`flock` on unix,
+`LockFileEx` on Windows — `cmd/aii/filelock_*.go`) for the whole run, so
+the kernel releases it when the process exits or is killed. Two rules
+keep it sound:
+
+- **Never unlink the lock file.** One process can lock an unlinked inode
+  while another locks a new file at the same path, and both would run.
+  Release truncates the file instead.
+- **The PID in the file is for display only.** `aii cron status` prints
+  it. Deciding ownership from a PID's liveness is what let two runs that
+  both saw a dead PID remove the file and each claim the lock. The one
+  exception is the transitional block in `acquireIndexLock`, which
+  stands aside while the file names another live process because aii
+  0.6.0 and earlier took no advisory lock; delete it, and its twin in
+  `indexLocked`, once no such binary is in use. A process that exited
+  but has not been reaped still has a process table entry, so a zombie
+  indexer reads as live and costs a skipped interval until its parent
+  reaps it.
+- **"The lock cannot be evaluated" is a third outcome, never "held".**
+  `acquireIndexLock` and `indexLocked` return an error for a lock file
+  they cannot open and for a filesystem whose locks fail (ENOLCK,
+  ENOTSUP). Folding that into "another indexer is running" stops
+  scheduled indexing silently, because `--quiet` hides the message and
+  the exit status stays 0. `aii index` returns the error; `aii cron
+  status` prints `Lock:  unknown`.
+- **Probe with a shared lock, and retry before giving up.**
+  `aii cron status` must not make a scheduled run skip its interval, so
+  the probe takes `LOCK_SH` and `acquireIndexLock` retries for
+  `lockRetryWindow` before concluding the lock is held.
+- **On Windows the lock covers one byte past the end of the file**, not
+  the whole range. Windows byte-range locks are mandatory: locking the
+  range that holds the PID would make every other handle's read fail,
+  and `aii cron status` would report pid 0 for every running indexer.
+
+### The scheduled job's environment
+
+Everything about a scheduled run follows from the DB path: which
+database it indexes, and which `cron.log` it writes and trims. The
+installer takes that path from `AII_DB`, so `buildLaunchdPlist`,
+`cronLine`, and `schtasksAction` all pass `AII_DB` to the job when it is
+set. Add any further environment the indexer needs to all three.
+
+Three rules go with that:
+
+- **Resolve the path at install time.** `dbEnvOverride` and `dataDir`
+  return absolute paths, because launchd runs the job from `/` and cron
+  from `$HOME`, so a relative `AII_DB` would send the job elsewhere.
+- **Quote every path, not just the new one.** The crontab line runs
+  through `/bin/sh`, so the binary's path and the log's path go through
+  `shellQuote` along with the database's. `shellQuote` also escapes `%`,
+  which cron reads as a newline.
+- **Refuse a command Task Scheduler would mangle.** `schtasksAction`
+  rejects a `%` in the path, which `cmd` expands even inside quotes with
+  no escape available on a command line, and a command over the
+  documented 262-character `/TR` limit.
+
+`aii index` trims `cron.log` to its last 1 MiB once it passes 8 MiB
+(`trimLogFile` in `cmd/aii/cron.go`). The trim rewrites the file in
+place, because launchd and the crontab `>>` redirect both hold it open
+in append mode while the indexer runs.
 
 ### Module layout
 
@@ -158,6 +249,12 @@ internal/source/         # source.Source interface + per-agent parsers.
 internal/source/claudecode
 internal/source/codex
 internal/source/cursor
+internal/source/pi           # ~/.pi/agent/sessions JSONL, offset-based
+internal/source/opencode     # opencode.db, opened read-only (mode=ro)
+internal/source/gemini       # ~/.gemini/tmp/*/chats JSONL record log
+internal/source/copilot      # VS Code chatSessions operation log / JSON
+internal/source/aider        # .aider.chat.history.md, found per workspace
+internal/source/cline        # Cline and Roo Code task storage (one parser)
 internal/indexer/        # orchestrates Sources → single writer goroutine
 internal/redact/         # regex-based secret scrubber used by the indexer
 internal/store/          # sqlite schema, hybrid FTS search, migrations
@@ -185,7 +282,45 @@ may touch the network is `internal/cloudsync` behind the explicit
 - **External-content FTS gotcha.** `messages_fts` and
   `messages_fts_tri` are external-content tables. `COUNT(*)` delegates
   to `messages`, not the FTS shadow. Use `<table>_docsize` to detect
-  empty indexes — see `migrateTrigram`.
+  empty indexes — see `trigramIndexStale`, and read both counts in one
+  transaction: in separate statements a concurrent writer makes a
+  current index look stale.
+- **A delete leaves its text in the FTS index.** FTS5 answers the
+  delete trigger by appending a marker; the old terms and the marker
+  both stay on disk until a merge discards them. Reindexing a
+  transcript deletes and reinserts its messages, so anything that
+  replaces a large share of the corpus has to merge afterwards or the
+  indexes keep a copy of what it replaced. `aii index --full` calls
+  `store.OptimizeFTS`; `aii compact` calls it and then `store.Vacuum`,
+  which is what returns the freed pages to the filesystem. Both are
+  long writes under the index lock, by the rule below. Don't add the
+  merge to incremental runs: the scheduler fires every five minutes
+  and the merge reads and rewrites the whole index.
+- **A checkpoint reports a blocked reader in its result row, not as an
+  error.** `PRAGMA wal_checkpoint(TRUNCATE)` returns `busy, log,
+  checkpointed`; a reader that holds the log gives `busy` 1 and a
+  non-zero `log`, and the pragma itself succeeds. Run it through
+  `Exec` and the log keeps a full copy of the database while the code
+  reads it as emptied. Call `store.CheckpointTruncate`, which reads
+  the row, retries, and returns `store.ErrCheckpointBusy`.
+- **Only an index run rebuilds.** `store.Open` applies the cheap
+  migrations; the rebuilds that read every message belong to
+  `store.OpenForIndex`, which runs under the index lock. A query
+  command that rebuilds holds the write lock for minutes and the
+  indexer loses batches to `SQLITE_BUSY`.
+- **A batch is one transaction, and a batch that fails is reindexed.**
+  `indexer.apply` writes the delete, the session, the messages, the
+  usage, and the index state together, retrying while the lock is held.
+  A batch that still fails sets `index_state.needs_reindex` for its
+  file; every source turns that into a from-the-start reparse through
+  `source.FullForFile`. Never advance index state for a batch that did
+  not commit.
+- **A batch marks the `index_state` row its source reads back.** The
+  indexer marks `Batch.MarkKey()`, which is `State.SourcePath` unless
+  the source set `ReindexKey`. A source whose batch carries a key it
+  never looks up again (Aider's per-chat key, the old path Gemini and
+  Copilot delete when a session migrates) must set `ReindexKey` to the
+  file it does look up, or a deferred batch is lost for good.
 - **Triggers must be rewired, not additive.** `CREATE TRIGGER IF NOT
   EXISTS` is a no-op when the trigger exists with a different body.
   The trigram migration drops and recreates all three message
@@ -241,6 +376,23 @@ may touch the network is `internal/cloudsync` behind the explicit
    `internal/mcpserver/helpers.go`. Update `agent_codes` in `help
    --json` and the cite-token regex.
 4. Update `README.md` (source list) and this file.
+5. Never write to the agent's data. Open SQLite stores with `mode=ro` (not `immutable=1`, which ignores a live WAL), and skip the source in `--redact-sources`.
+6. If the agent's files record token counts, put them in `Batch.Usage` (`store.Usage`). Give each API request a stable `Key` so reading the same bytes twice stores one row, and set `Cumulative` when the agent logs running totals instead of per-request counts. For running totals, set `Seq` to the line's absolute byte offset in the file (not the offset within the bytes read this run); reports order running totals by timestamp, then `Seq`, and treat any count that drops as a restart. Usage rows are keyed by session uid, not `sessions.id`, and `DeleteBySourcePath` leaves them in place; keep it that way, because usage must outlive the transcript.
+7. Test the parser with synthetic fixtures in `internal/source/<name>/*_test.go`, including a second index pass that adds no rows.
+
+### Recording real sessions for parser tests
+
+`scripts/agent-fixtures/run.sh` installs the newest pi and opencode releases in a Docker container and runs a short two-turn chat with each through OpenRouter (read `README.md`, then write `notes.txt`). The container's HOME is a host directory under `~/scratch/aii-agent-runs/`, so the session files land on the host, where `aii` can index them with a throwaway `AII_DB`:
+
+```sh
+OPENROUTER_API_KEY=... scripts/agent-fixtures/run.sh all   # or pi, opencode
+PI_CODING_AGENT_SESSION_DIR=~/scratch/aii-agent-runs/pi/home/.pi/agent/sessions AII_DB=/tmp/t.db aii index --source pi
+XDG_DATA_HOME=~/scratch/aii-agent-runs/opencode/home/.local/share AII_DB=/tmp/t.db aii index --source opencode
+```
+
+The script header lists its settings (model, versions, output dir). A run costs under one cent with the default model. Gemini CLI is not covered because it only speaks Google's Gemini API, and Copilot Chat cannot run outside VS Code. Trimmed recordings live in `internal/source/pi/testdata/` and `internal/source/opencode/testdata/`; they contain only the script's prompts.
+
+Aider, Cline CLI, and Roo CLI each have their own image and runner: `scripts/agent-fixtures/<tool>-run.sh <output-dir>` builds `<tool>.Dockerfile` and runs two short tasks with `<output-dir>` as the container's HOME. Pass the key as `OPENROUTER_API_KEY` or through a Docker env file named by `ENV_FILE`. The Roo CLI writes the key to `<output-dir>/.vscode-mock/global-storage/secrets.json`, so delete that file after the run. Trimmed recordings live in `internal/source/aider/testdata/recorded.md` and `internal/source/cline/testdata/recorded/`.
 
 ### Agent-mode CLI changes
 
@@ -274,7 +426,7 @@ Both `structuredContent` and a text fallback must be set. Use
 every message's content (and session title/summary) before writing,
 unless the user passes `aii index --no-redact`. `--redact-sources` also
 rewrites the JSONL transcript files in place — Cursor's SQLite store is
-skipped. If you add a new secret shape, keep the placeholder pure ASCII
+skipped, as are pi, opencode, Gemini CLI, Copilot Chat, Aider, Cline, and Roo Code. If you add a new secret shape, keep the placeholder pure ASCII
 and free of `"` or `\` so running the pattern over a raw JSONL line
 still leaves a parseable document.
 
