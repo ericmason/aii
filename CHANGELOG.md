@@ -48,6 +48,9 @@ called out under **Changed** when they happen.
   machine unless you explicitly enable `aii sync` (or `aii ask`).
 
 ### Fixed
+- `aii index` no longer logs that Cursor or opencode isn't installed.
+  The scheduled job wrote three of these lines to `cron.log` on every
+  run. `aii index --verbose` still shows them.
 - `aii search --role user` on Claude Code sessions no longer returns
   tool output and text Claude Code wrote on your behalf. Tool results
   are now role `tool`, as they already were for Codex, pi, Cline,
