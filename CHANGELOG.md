@@ -46,6 +46,9 @@ called out under **Changed** when they happen.
 - The README's "zero network" promise is now "local-first": indexing,
   search, and MCP still work fully offline and nothing leaves your
   machine unless you explicitly enable `aii sync` (or `aii ask`).
+- `aii index` uses much less CPU. Redaction runs a secret pattern only
+  on messages that contain a fixed string the pattern needs, such as
+  `ghp_`, and redacts exactly what it did before.
 
 ### Fixed
 - `aii search --role user` on Claude Code sessions no longer returns

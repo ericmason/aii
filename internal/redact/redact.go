@@ -21,21 +21,43 @@ package redact
 
 import (
 	"regexp"
+	"regexp/syntax"
+	"slices"
 	"strings"
+	"sync"
 )
 
 // namedPattern is what both the vendored gitleaks rules and the
-// hand-rolled extras compile down to. A pattern with no capture groups
+// hand-rolled extras are written as. A pattern with no capture groups
 // replaces the whole match with [REDACTED:<id>]; a pattern with one or
 // more groups replaces the first group, so any keyword or header we
 // used as context anchor stays visible in the output.
 type namedPattern struct {
-	id string
-	// One of `raw` or `re` is set. `raw` holds the source regex for
-	// lazy compilation — with 200+ rules, deferring until first use
-	// keeps init cheap.
+	id  string
 	raw string
-	re  *regexp.Regexp
+}
+
+// rule is a namedPattern ready to run.
+type rule struct {
+	id string
+	// literals are the folded strings of which at least one is in any
+	// text the regex matches. Empty means the rule always runs.
+	literals []string
+	// re compiles the regex on first use. Most runs need a few of the
+	// 200+ rules, and compiling them all takes longer than a small
+	// index run.
+	re func() *regexp.Regexp
+}
+
+// mayMatch reports whether the rule could match a text whose foldASCII
+// form is folded.
+func (r *rule) mayMatch(folded string) bool {
+	for _, lit := range r.literals {
+		if strings.Contains(folded, lit) {
+			return true
+		}
+	}
+	return len(r.literals) == 0
 }
 
 // extraRules are the hand-rolled patterns that survive after gitleaks
@@ -65,37 +87,35 @@ var extraRules = []namedPattern{
 	{id: "url-password", raw: `\b[a-zA-Z][a-zA-Z0-9+.-]*://[^\s:/@]+:([^\s@/]+)@`},
 }
 
-// compiled is the merged rule set, built lazily on first call.
-var compiled []namedPattern
-
-func ensureCompiled() {
-	if compiled != nil {
-		return
-	}
-	out := make([]namedPattern, 0, len(gitleaksRules)+len(extraRules))
-	for _, p := range gitleaksRules {
-		re, err := regexp.Compile(p.raw)
+// rules is the merged rule set, built on first call.
+var rules = sync.OnceValue(func() []*rule {
+	var out []*rule
+	for _, p := range slices.Concat(gitleaksRules, extraRules) {
+		parsed, err := syntax.Parse(p.raw, syntax.Perl)
 		if err != nil {
 			continue
 		}
-		out = append(out, namedPattern{id: p.id, re: re})
+		out = append(out, &rule{
+			id:       p.id,
+			literals: requiredLiterals(parsed),
+			re:       sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(p.raw) }),
+		})
 	}
-	for _, p := range extraRules {
-		re, err := regexp.Compile(p.raw)
-		if err != nil {
-			continue
-		}
-		out = append(out, namedPattern{id: p.id, re: re})
-	}
-	compiled = out
-}
+	return out
+})
 
 // Redact returns s with every matched secret replaced by a placeholder.
 // A string with no matches is returned unchanged.
 func Redact(s string) string {
-	ensureCompiled()
-	for _, p := range compiled {
-		s = applyPattern(s, p)
+	folded := foldASCII(s)
+	for _, r := range rules() {
+		if !r.mayMatch(folded) {
+			continue
+		}
+		if out := applyRule(s, r); out != s {
+			// A placeholder can hold a string a later rule looks for.
+			s, folded = out, foldASCII(out)
+		}
 	}
 	return s
 }
@@ -110,28 +130,29 @@ func RedactBytes(b []byte) []byte {
 // HasSecret reports whether s appears to contain any known secret
 // shape. Used by the source-rewriter to skip untouched files.
 func HasSecret(s string) bool {
-	ensureCompiled()
-	for _, p := range compiled {
-		if p.re.MatchString(s) {
+	folded := foldASCII(s)
+	for _, r := range rules() {
+		if r.mayMatch(folded) && r.re().MatchString(s) {
 			return true
 		}
 	}
 	return false
 }
 
-// applyPattern replaces either the first capture group (when present)
+// applyRule replaces either the first capture group (when present)
 // or the whole match with the pattern's placeholder. Replacing just the
 // group keeps anchoring context — `api_key=[REDACTED:…]` reads better
 // than `[REDACTED:…]`.
-func applyPattern(s string, p namedPattern) string {
-	if !p.re.MatchString(s) {
+func applyRule(s string, r *rule) string {
+	re := r.re()
+	if !re.MatchString(s) {
 		return s
 	}
-	placeholder := "[REDACTED:" + p.id + "]"
-	if p.re.NumSubexp() == 0 {
-		return p.re.ReplaceAllString(s, placeholder)
+	placeholder := "[REDACTED:" + r.id + "]"
+	if re.NumSubexp() == 0 {
+		return re.ReplaceAllString(s, placeholder)
 	}
-	idxs := p.re.FindAllStringSubmatchIndex(s, -1)
+	idxs := re.FindAllStringSubmatchIndex(s, -1)
 	if len(idxs) == 0 {
 		return s
 	}
