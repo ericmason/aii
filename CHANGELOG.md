@@ -53,8 +53,9 @@ called out under **Changed** when they happen.
   whose number was taken, lost a line that was half-written when it ran,
   and changed the session's title to a later prompt. To get back what
   earlier versions dropped, run `aii index --source codex --full`.
-- `aii index --full` keeps Codex sessions that exist only in
-  `history.jsonl`. Before, it deleted them.
+- `aii index` keeps Codex sessions that it knows only from
+  `history.jsonl`. Before, `--full` deleted them, and so did a normal
+  run after Codex trimmed that file.
 - `aii search --role user` on Claude Code sessions no longer returns
   tool output and text Claude Code wrote on your behalf. Tool results
   are now role `tool`, as they already were for Codex, pi, Cline,

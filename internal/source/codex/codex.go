@@ -256,22 +256,13 @@ func (s *Source) scanRolloutFile(ctx context.Context, db *store.DB, full bool, o
 		lastTS        int64
 		readOffset    = startOffset
 		lastLineStart = startOffset
-		ordinalBase   int
 	)
 
 	if startOffset > 0 {
-		// session_meta is on line 1, which an earlier run consumed. Read
-		// the id from there: the new messages are numbered after the
-		// stored ones. Older index runs stored a forked rollout under its
-		// parent's id, so the sessions table is only the fallback.
+		// session_meta is on line 1, which an earlier run consumed. Older
+		// index runs stored a forked rollout under its parent's id, so
+		// the sessions table is only the fallback, below.
 		sessionUID, parentUID = rolloutMetaIDs(absPath)
-		if sessionUID == "" {
-			sessionUID, _ = sessionUIDFromPath(db, absPath)
-		}
-		ordinalBase, title, err = storedProgress(db, sessionUID)
-		if err != nil {
-			return fmt.Errorf("read stored session: %w", err)
-		}
 	}
 
 	for {
@@ -288,7 +279,7 @@ func (s *Source) scanRolloutFile(ctx context.Context, db *store.DB, full bool, o
 			readOffset += int64(len(lineBytes))
 		}
 		if err == io.EOF {
-			// Text after the last newline is a line still being written.
+			// Text after the last newline may be a line still being written.
 			// lastLineStart stays before it, so the next run reads it whole.
 			break
 		}
@@ -351,7 +342,7 @@ func (s *Source) scanRolloutFile(ctx context.Context, db *store.DB, full bool, o
 			if !ok {
 				continue
 			}
-			msg.Ordinal = ordinalBase + len(messages)
+			msg.Ordinal = len(messages)
 			msg.SourceOffset = lastLineStart - int64(len(lineBytes))
 			messages = append(messages, msg)
 			if ts > lastTS {
@@ -414,6 +405,22 @@ func (s *Source) scanRolloutFile(ctx context.Context, db *store.DB, full bool, o
 		case out <- srcpkg.Batch{State: state, Truncate: truncate}:
 		}
 		return nil
+	}
+
+	if !truncate {
+		// The session may have messages already, from this file or from
+		// another one. Number the new ones after them, and keep the title,
+		// which comes from the session's first prompt.
+		next, storedTitle, err := storedProgress(db, sessionUID)
+		if err != nil {
+			return fmt.Errorf("read stored session: %w", err)
+		}
+		for i := range messages {
+			messages[i].Ordinal += next
+		}
+		if storedTitle != "" {
+			title = storedTitle
+		}
 	}
 
 	// Key each running total by its file and line byte offset, so reading
@@ -639,22 +646,14 @@ func (s *Source) scanHistory(ctx context.Context, db *store.DB, full bool, out c
 	}
 	full = srcpkg.FullForFile(full, prev)
 
-	truncate := false
+	// Codex trims this file, and the index may then hold the only copy of
+	// a session. So reading it again from the start deletes nothing.
 	startOffset := int64(0)
-	if prev != nil {
-		if size < prev.Size {
-			truncate = true
-			startOffset = 0
-		} else {
-			if !full && size == prev.Size && mtimeNs == prev.MtimeNs {
-				return nil
-			}
-			startOffset = prev.LastOffset
+	if prev != nil && !full && size >= prev.Size {
+		if size == prev.Size && mtimeNs == prev.MtimeNs {
+			return nil
 		}
-	}
-	if full {
-		truncate = true
-		startOffset = 0
+		startOffset = prev.LastOffset
 	}
 
 	f, err := os.Open(path)
@@ -674,13 +673,9 @@ func (s *Source) scanHistory(ctx context.Context, db *store.DB, full bool, out c
 	readOffset := startOffset
 	lastLineStart := startOffset
 
-	// Reading from the start replaces the sessions stored from this file,
-	// so those don't count as existing: skipping them would delete them.
-	fromStart := truncate
 	sessionExists := func(uid string) (bool, error) {
 		var n int
-		err := db.DB.QueryRow(`SELECT 1 FROM sessions WHERE session_uid = ? AND (NOT ? OR source_path <> ?) LIMIT 1`,
-			uid, fromStart, absPath).Scan(&n)
+		err := db.DB.QueryRow(`SELECT 1 FROM sessions WHERE session_uid = ? LIMIT 1`, uid).Scan(&n)
 		if errors.Is(err, sql.ErrNoRows) {
 			return false, nil
 		}
@@ -702,7 +697,7 @@ func (s *Source) scanHistory(ctx context.Context, db *store.DB, full bool, out c
 			readOffset += int64(len(lineBytes))
 		}
 		if err == io.EOF {
-			// Text after the last newline is a line still being written.
+			// Text after the last newline may be a line still being written.
 			// lastLineStart stays before it, so the next run reads it whole.
 			break
 		}
@@ -779,11 +774,8 @@ func (s *Source) scanHistory(ctx context.Context, db *store.DB, full bool, out c
 			Session:  session,
 			Messages: []store.Message{msg},
 			State:    batchState,
-			Truncate: truncate,
 		}:
 		}
-		// Only truncate once, on the first emitted batch.
-		truncate = false
 	}
 
 	// Emit a trailing state-only batch so the file-level offset is always
@@ -797,7 +789,7 @@ func (s *Source) scanHistory(ctx context.Context, db *store.DB, full bool, out c
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
-	case out <- srcpkg.Batch{State: state, Truncate: truncate}:
+	case out <- srcpkg.Batch{State: state}:
 	}
 	return nil
 }
