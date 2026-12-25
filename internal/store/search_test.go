@@ -13,7 +13,7 @@ func TestNormalizeMatch(t *testing.T) {
 		{`"exact phrase"`, `"exact phrase"`},
 		{`auth "exact phrase" token`, `auth* "exact phrase" token*`},
 		// FTS operator characters in bare words must not leak into the MATCH
-		// expression — sanitizeToken strips non-alphanumerics.
+		// expression: sanitizeToken strips them from around a word.
 		{`(AND) NEAR (foo)`, `"AND"* "NEAR"* foo*`},
 		// Uppercase AND/OR/NOT between terms are boolean operators.
 		{`download OR extract OR app`, `download* OR extract* OR app*`},
@@ -30,7 +30,12 @@ func TestNormalizeMatch(t *testing.T) {
 		{`NOT auth token`, `token*`},
 		// Lowercase operator words are ordinary search terms.
 		{`this or that`, `this* or* that*`},
-		{`semi:colon`, `semicolon*`},
+		// A word with punctuation inside is a phrase: the index splits it
+		// at the punctuation too.
+		{`semi:colon`, `"semi:colon"*`},
+		{`codello-plugin`, `"codello-plugin"*`},
+		{`(internal/store/store.go),`, `"internal/store/store.go"*`},
+		{`isn't fixed.`, `"isn't"* fixed*`},
 		{`snake_case`, `snake_case*`},
 		{`"un"closed`, `"un" closed*`},
 		// Unicode letters survive (anything > 127 is preserved).
@@ -91,9 +96,10 @@ func TestSanitizeToken(t *testing.T) {
 		{"abc123", "abc123"},
 		{"snake_case", "snake_case"},
 		{"camelCase", "camelCase"},
-		{"has-dash", "hasdash"},
-		{"a.b.c", "abc"},
-		{"a:b", "ab"},
+		{"has-dash", "has-dash"},
+		{"a.b.c.", "a.b.c"},
+		{"--since", "since"},
+		{`a"b`, "ab"},
 		{"(foo)", "foo"},
 		{"café", "café"},
 		{"", ""},
@@ -117,6 +123,28 @@ func TestSanitizePhrase(t *testing.T) {
 	for _, c := range cases {
 		if got := sanitizePhrase(c.in); got != c.want {
 			t.Errorf("sanitizePhrase(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}
+
+// The index splits text at punctuation, so a query word has to be split
+// the same way or it can never match.
+func TestSearch_WordsWithPunctuation(t *testing.T) {
+	db := openTestDB(t)
+	want := seed(t, db, &Session{Agent: "codex", UID: "sess-a", StartedAt: 100, SourcePath: "/tmp/a.jsonl"},
+		[]Message{{Ordinal: 0, Role: "user", TS: 100, Content: "The codello-plugin hook in internal/store/search.go isn't fixed, see COD-3562."}})
+	seed(t, db, &Session{Agent: "codex", UID: "sess-b", StartedAt: 100, SourcePath: "/tmp/b.jsonl"},
+		[]Message{{Ordinal: 0, Role: "user", TS: 100, Content: "A plugin store and a search, 3562 of them, fixed by codello."}})
+	for _, q := range []string{
+		"codello-plugin", "codello-plug", "search.go", "store/search.go", "COD-3562", "cod-3562 hook",
+		"isn't", "(codello-plugin)", "hook:", `"codello-plugin" fixed`,
+	} {
+		results, err := db.Search(Query{Text: q})
+		if err != nil {
+			t.Fatalf("Search(%q): %v", q, err)
+		}
+		if len(results) != 1 || results[0].SessionID != want {
+			t.Errorf("Search(%q) returned %d sessions, want only sess-a", q, len(results))
 		}
 	}
 }

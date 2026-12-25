@@ -394,6 +394,10 @@ func normalizeMatch(q string) string {
 		case ftsKeywords[it.text]:
 			// A bare NEAR* or OR* is a syntax error; quoting makes it a term.
 			return `"` + it.text + `"*`
+		case strings.IndexFunc(it.text, isWordPunct) >= 0:
+			// The tokenizer splits stored text at punctuation, so
+			// "store.go"* looks for "store" followed by "go...".
+			return `"` + it.text + `"*`
 		default:
 			return it.text + "*"
 		}
@@ -515,14 +519,23 @@ func joinMatch(items []matchItem, render func(matchItem) string) (expr string, d
 
 func isSpace(r rune) bool { return r == ' ' || r == '\t' || r == '\n' || r == '\r' }
 
+// isWordPunct reports whether r is punctuation or a symbol rather than
+// part of a word. Every non-ASCII rune counts as part of a word.
+func isWordPunct(r rune) bool {
+	return r != '_' && r <= 127 &&
+		(r < '0' || r > '9') && (r < 'a' || r > 'z') && (r < 'A' || r > 'Z')
+}
+
+// sanitizeToken strips the punctuation around a bare word, and any quotes
+// and control characters inside it.
 func sanitizeToken(s string) string {
-	var b strings.Builder
-	for _, r := range s {
-		if r == '_' || (r >= '0' && r <= '9') || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r > 127 {
-			b.WriteRune(r)
+	s = strings.Map(func(r rune) rune {
+		if r == '"' || r < ' ' {
+			return -1
 		}
-	}
-	return b.String()
+		return r
+	}, s)
+	return strings.TrimFunc(s, isWordPunct)
 }
 
 func sanitizePhrase(s string) string {

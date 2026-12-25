@@ -346,9 +346,11 @@ Query-string rules (applied by the normalizer):
 - Bare words become prefix terms — `webhook auth` → `webhook* auth*`
   on porter, `"webhook" "auth"` on trigram.
 - Double-quoted phrases are preserved verbatim — `"api key rotation"`.
-- Non-alphanumeric chars are stripped from bare words, so FTS5 special
-  syntax (`AND`, `OR`, `NEAR`, `:`, parens) can't detonate on user
-  input.
+- A word with punctuation inside is matched as written — `store.go` →
+  `"store.go"*`, which finds `store` followed by `go`. Punctuation
+  around a word is dropped.
+- Uppercase `AND`, `OR`, and `NOT` between terms are boolean operators.
+  Other FTS5 syntax (`NEAR`, `:`, parens) is treated as plain text.
 
 Examples:
 
