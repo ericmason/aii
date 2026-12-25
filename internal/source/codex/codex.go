@@ -38,13 +38,15 @@ func (s *Source) Scan(ctx context.Context, db *store.DB, full bool, out chan<- s
 		return fmt.Errorf("resolve home dir: %w", err)
 	}
 
+	// Sessions this run emitted. The database may not have them yet.
+	sent := map[string]bool{}
 	sessionsRoot := filepath.Join(home, ".codex", "sessions")
-	if err := s.scanRollouts(ctx, db, full, out, sessionsRoot); err != nil {
+	if err := s.scanRollouts(ctx, db, full, sent, out, sessionsRoot); err != nil {
 		return err
 	}
 
 	historyPath := filepath.Join(home, ".codex", "history.jsonl")
-	if err := s.scanHistory(ctx, db, full, out, historyPath); err != nil {
+	if err := s.scanHistory(ctx, db, full, sent, out, historyPath); err != nil {
 		return err
 	}
 	return nil
@@ -144,7 +146,7 @@ type functionCallOutputPayload struct {
 	Output string `json:"output"`
 }
 
-func (s *Source) scanRollouts(ctx context.Context, db *store.DB, full bool, out chan<- srcpkg.Batch, root string) error {
+func (s *Source) scanRollouts(ctx context.Context, db *store.DB, full bool, sent map[string]bool, out chan<- srcpkg.Batch, root string) error {
 	info, err := os.Stat(root)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -171,7 +173,7 @@ func (s *Source) scanRollouts(ctx context.Context, db *store.DB, full bool, out 
 		if !strings.HasPrefix(name, "rollout-") || !strings.HasSuffix(name, ".jsonl") {
 			return nil
 		}
-		if err := s.scanRolloutFile(ctx, db, full, out, path); err != nil {
+		if err := s.scanRolloutFile(ctx, db, full, sent, out, path); err != nil {
 			if err == context.Canceled || err == context.DeadlineExceeded {
 				return err
 			}
@@ -181,7 +183,7 @@ func (s *Source) scanRollouts(ctx context.Context, db *store.DB, full bool, out 
 	})
 }
 
-func (s *Source) scanRolloutFile(ctx context.Context, db *store.DB, full bool, out chan<- srcpkg.Batch, path string) error {
+func (s *Source) scanRolloutFile(ctx context.Context, db *store.DB, full bool, sent map[string]bool, out chan<- srcpkg.Batch, path string) error {
 	absPath, err := filepath.Abs(path)
 	if err != nil {
 		absPath = path
@@ -407,6 +409,12 @@ func (s *Source) scanRolloutFile(ctx context.Context, db *store.DB, full bool, o
 		return nil
 	}
 
+	sent[sessionUID] = true
+	if parentUID == sessionUID {
+		// Line 1 isn't a session_meta, so a later one named this file.
+		parentUID = ""
+	}
+
 	if !truncate {
 		// The session may have messages already, from this file or from
 		// another one. Number the new ones after them, and keep the title,
@@ -625,7 +633,7 @@ type historyLine struct {
 	Text      string `json:"text"`
 }
 
-func (s *Source) scanHistory(ctx context.Context, db *store.DB, full bool, out chan<- srcpkg.Batch, path string) error {
+func (s *Source) scanHistory(ctx context.Context, db *store.DB, full bool, sent map[string]bool, out chan<- srcpkg.Batch, path string) error {
 	absPath, err := filepath.Abs(path)
 	if err != nil {
 		absPath = path
@@ -673,18 +681,19 @@ func (s *Source) scanHistory(ctx context.Context, db *store.DB, full bool, out c
 	readOffset := startOffset
 	lastLineStart := startOffset
 
-	// A session from this file has one message. One with more has a
-	// rollout, which a full read must not replace with a single prompt.
-	lookUp := func(uid string) (exists, onlyHere bool, err error) {
+	// fromLine reports whether the stored session holds only the message
+	// that line h gave it. If Codex trimmed that line, or a rollout added
+	// messages, a full read must not replace them.
+	lookUp := func(h historyLine) (exists, fromLine bool, err error) {
 		err = db.DB.QueryRow(`
-			SELECT source_path = ? AND (SELECT COUNT(*) FROM messages WHERE session_id = s.id) <= 1
-			FROM sessions s WHERE agent = 'codex' AND session_uid = ?`, absPath, uid).Scan(&onlyHere)
+			SELECT source_path = ? AND NOT EXISTS (
+				SELECT 1 FROM messages WHERE session_id = s.id AND NOT (ordinal = 0 AND COALESCE(ts, 0) = ?))
+			FROM sessions s WHERE agent = 'codex' AND session_uid = ?`, absPath, h.TS, h.SessionID).Scan(&fromLine)
 		if errors.Is(err, sql.ErrNoRows) {
 			return false, false, nil
 		}
-		return err == nil, onlyHere, err
+		return err == nil, fromLine, err
 	}
-	sent := map[string]bool{} // sessions this run already emitted
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -730,11 +739,11 @@ func (s *Source) scanHistory(ctx context.Context, db *store.DB, full bool, out c
 		if sent[h.SessionID] {
 			continue
 		}
-		exists, onlyHere, err := lookUp(h.SessionID)
+		exists, fromLine, err := lookUp(h)
 		if err != nil {
 			return fmt.Errorf("look up session: %w", err)
 		}
-		if exists && !(full && onlyHere) {
+		if exists && !(full && fromLine) {
 			continue
 		}
 		sent[h.SessionID] = true

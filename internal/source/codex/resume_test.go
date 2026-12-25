@@ -68,7 +68,7 @@ type historySource struct {
 
 func (h historySource) Name() string { return "codex" }
 func (h historySource) Scan(ctx context.Context, db *store.DB, full bool, out chan<- srcpkg.Batch) error {
-	return h.s.scanHistory(ctx, db, full, out, h.path)
+	return h.s.scanHistory(ctx, db, full, map[string]bool{}, out, h.path)
 }
 
 func openDB(t *testing.T) *store.DB {
@@ -112,8 +112,10 @@ func messages(t *testing.T, db *store.DB, uid string) (title string, texts []str
 	return s.Title, texts
 }
 
-func historyLineFor(uid, text string) string {
-	return fmt.Sprintf(`{"session_id":%q,"ts":1,"text":%q}`, uid, text) + "\n"
+func historyLineFor(uid, text string) string { return historyLineAt(uid, text, 1) }
+
+func historyLineAt(uid, text string, ts int) string {
+	return fmt.Sprintf(`{"session_id":%q,"ts":%d,"text":%q}`, uid, ts, text) + "\n"
 }
 
 // A session can have messages before its rollout is first read: from
@@ -150,7 +152,7 @@ func TestHistorySessionsAreNeverDeleted(t *testing.T) {
 		{a1 + a2 + b + c[:9], false}, // c is still being written
 		{a1 + a2 + b + c, false},
 		{d, false}, // trimmed
-		{d, true},
+		{historyLineAt("a", "third a", 3) + d, true},
 	} {
 		write(t, path, step.text)
 		indexHistory(t, db, path, step.full)
@@ -168,13 +170,17 @@ func TestHistorySessionsAreNeverDeleted(t *testing.T) {
 func TestFullHistoryReadReplacesListedSessions(t *testing.T) {
 	db := openDB(t)
 	path := filepath.Join(t.TempDir(), "history.jsonl")
-	write(t, path, historyLineFor("a", "key AKIAIOSFODNN7EXAMPLE end")+historyLineFor("r", "prompt"))
+	write(t, path, historyLineFor("a", "key AKIAIOSFODNN7EXAMPLE end")+historyLineFor("r", "prompt")+historyLineFor("p", "prompt"))
 	indexHistory(t, db, path, false) // without redaction
 	r, err := db.SessionByUID("codex", "r")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.DB.Exec(`INSERT INTO messages (session_id, ordinal, role, content) VALUES (?, 1, 'assistant', 'answer')`, r.ID); err != nil {
+	if _, err := db.DB.Exec(`INSERT INTO messages (session_id, ordinal, role, ts, content) VALUES (?, 1, 'assistant', 1, 'answer')`, r.ID); err != nil {
+		t.Fatal(err)
+	}
+	// Session p now comes from another machine.
+	if _, err := db.DB.Exec(`UPDATE sessions SET source_path = 'aii-sync://m/p', title = 'synced' WHERE session_uid = 'p'`); err != nil {
 		t.Fatal(err)
 	}
 	src := []srcpkg.Source{historySource{New(), path}}
@@ -188,6 +194,9 @@ func TestFullHistoryReadReplacesListedSessions(t *testing.T) {
 	}
 	if _, got := messages(t, db, "r"); !slices.Equal(got, []string{"prompt", "answer"}) {
 		t.Errorf("rollout session holds %q", got)
+	}
+	if title, _ := messages(t, db, "p"); title != "synced" {
+		t.Errorf("synced session was replaced: title %q", title)
 	}
 }
 
@@ -213,5 +222,49 @@ func TestResumedRolloutKeepsMessagesUnderAnotherID(t *testing.T) {
 	}
 	if _, got := messages(t, db, "r"); !slices.Equal(got, []string{"one", "three"}) {
 		t.Errorf("session r holds %q", got)
+	}
+}
+
+// Without a session_meta on line 1, a later one names the file. It must
+// not be taken for the parent of a fork, whose stored row is deleted.
+func TestRolloutWithoutMetaOnFirstLineGrows(t *testing.T) {
+	db := openDB(t)
+	path := filepath.Join(t.TempDir(), "rollout-r.jsonl")
+	text := "\n" + metaLine("r", "")
+	want := []string{"one", "two", "three"}
+	for _, m := range want {
+		text += msgLine("user", m)
+		write(t, path, text)
+		index(t, db, path, false)
+	}
+	if _, got := messages(t, db, "r"); !slices.Equal(got, want) {
+		t.Errorf("messages %q, want %q", got, want)
+	}
+}
+
+// The writer can lag behind the scan, so the scan itself has to remember
+// that a session came from a rollout.
+func TestHistorySkipsSessionsSentFromRollouts(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	dir := filepath.Join(home, ".codex", "sessions")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, filepath.Join(dir, "rollout-r.jsonl"), metaLine("r", "")+msgLine("user", "prompt"))
+	write(t, filepath.Join(home, ".codex", "history.jsonl"), historyLineFor("r", "prompt")+historyLineFor("h", "other"))
+	out := make(chan srcpkg.Batch, 10) // nothing is written to the database
+	if err := New().Scan(context.Background(), openDB(t), false, out); err != nil {
+		t.Fatal(err)
+	}
+	close(out)
+	var got []string
+	for b := range out {
+		if b.Session.UID != "" {
+			got = append(got, b.Session.UID+" "+filepath.Base(b.Session.SourcePath))
+		}
+	}
+	if want := []string{"r rollout-r.jsonl", "h history.jsonl"}; !slices.Equal(got, want) {
+		t.Errorf("sessions sent %q, want %q", got, want)
 	}
 }

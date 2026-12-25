@@ -132,9 +132,9 @@ pi files are append-only and tail-follow by byte offset like the other JSONL sou
 
 Incremental by default; `--full` reads every transcript again and
 replaces what it had indexed for it. Codex sessions that Codex has since
-trimmed from `history.jsonl` stay as they are. A full run
-then merges the full-text indexes, so they do not keep a copy of
-everything it replaced; run
+trimmed from `history.jsonl` stay as they are, so a full run can't redact
+them. A full run then merges the full-text indexes, so they do not keep a
+copy of everything it replaced; run
 [`aii compact`](#aii-compact--shrink-the-database-file) afterwards to
 return the space that merge frees to the filesystem. `--verbose`
 logs each session as it's written, logs each item a source skips, and
