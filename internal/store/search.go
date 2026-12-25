@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"unicode"
 )
 
 type Query struct {
@@ -388,7 +389,7 @@ func (d *DB) RangeRows(sessionID int64, fromOrdinal, toOrdinal int) ([]Row, erro
 func normalizeMatch(q string) string {
 	out, _ := joinMatch(tokenizeMatch(q), func(it matchItem) string {
 		switch {
-		case it.text == "":
+		case !hasWord(it.text):
 			return ""
 		case it.phrase:
 			return `"` + it.text + `"`
@@ -398,7 +399,7 @@ func normalizeMatch(q string) string {
 		case strings.IndexFunc(it.text, isWordPunct) >= 0:
 			// The tokenizer splits stored text at punctuation, so
 			// "store.go"* looks for "store" followed by "go...".
-			return orJoined(it.text, `"`+it.text+`"*`, "", "*")
+			return orJoined(it.text, "*")
 		default:
 			return it.text + "*"
 		}
@@ -428,7 +429,7 @@ func normalizeMatchTrigram(q string) string {
 		if it.phrase {
 			return `"` + it.text + `"`
 		}
-		return orJoined(it.text, `"`+it.text+`"`, `"`, `"`)
+		return orJoined(it.text, "")
 	})
 	if dropped {
 		for _, it := range items {
@@ -486,20 +487,30 @@ func tokenizeMatch(q string) []matchItem {
 	return items
 }
 
-// orJoined returns term, or term OR the word without its punctuation, so
-// "sub-agent" also finds "subagent" and "user's" also finds "users". A
-// joined form under three characters would match too much to be useful.
-func orJoined(word, term, before, after string) string {
+// orJoined quotes word and, when that spells something else, adds OR the
+// word without its punctuation: "sub-agent" also finds "subagent", and
+// "user's" also finds "users". A joined form under three characters would
+// match too much to be useful. star is "*" for a prefix match, or "".
+func orJoined(word, star string) string {
 	joined := strings.Map(func(r rune) rune {
 		if isWordPunct(r) {
 			return -1
 		}
 		return r
 	}, word)
+	term := `"` + word + `"` + star
 	if joined == word || len([]rune(joined)) < 3 {
 		return term
 	}
-	return "(" + term + " OR " + before + joined + after + ")"
+	return "(" + term + ` OR "` + joined + `"` + star + ")"
+}
+
+// hasWord reports whether the porter index sees a word in s. A term
+// without one, such as a dash between words, would match nothing.
+func hasWord(s string) bool {
+	return strings.IndexFunc(s, func(r rune) bool {
+		return unicode.In(r, unicode.L, unicode.N, unicode.Co)
+	}) >= 0
 }
 
 // joinMatch renders items into a MATCH expression. render returns "" to

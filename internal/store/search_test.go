@@ -32,17 +32,21 @@ func TestNormalizeMatch(t *testing.T) {
 		{`this or that`, `this* or* that*`},
 		// A word with punctuation inside is a phrase, because the index
 		// splits it at the punctuation too, or the word without it.
-		{`semi:colon`, `("semi:colon"* OR semicolon*)`},
-		{`(store/store.go),`, `("store/store.go"* OR storestorego*)`},
+		{`semi:colon`, `("semi:colon"* OR "semicolon"*)`},
+		{`(store/store.go),`, `("store/store.go"* OR "storestorego"*)`},
 		{`a.b`, `"a.b"*`},
-		{`isn't fixed.`, `(("isn't"* OR isnt*) AND fixed*)`},
-		{`auth NOT sub-agent log OR x`, `auth* NOT (("sub-agent"* OR subagent*) AND log*) OR x*`},
+		{`A.N.D`, `("A.N.D"* OR "AND"*)`},
+		// The index sees no word in a dash or an arrow, so it is dropped.
+		{`auth — login →`, `auth* login*`},
+		{`auth NOT —`, `auth*`},
+		{`isn't fixed.`, `(("isn't"* OR "isnt"*) AND fixed*)`},
+		{`auth NOT sub-agent log OR x`, `auth* NOT (("sub-agent"* OR "subagent"*) AND log*) OR x*`},
 		{`snake_case`, `snake_case*`},
 		{`"un"closed`, `"un" closed*`},
 		// Unicode letters survive (anything > 127 is preserved).
 		{`café`, `café*`},
 		// Quoted phrases pass punctuation through (sanitizePhrase only strips quotes).
-		{`"!!!"`, `"!!!"`},
+		{`"!!!"`, `""`},
 	}
 	for _, c := range cases {
 		if got := normalizeMatch(c.in); got != c.want {
@@ -158,7 +162,7 @@ func TestSearch_PunctuatedWordMatchesOtherSpellings(t *testing.T) {
 		[]Message{{Ordinal: 0, Role: "user", TS: 100, Content: "What is the webhook retry policy for each user? The subagent runs on nodejs."}})
 	for _, q := range []string{
 		"what's webhook retry", "user's webhook", "user(s)", "sub-agent", "Node.js", `retry"policy`,
-		"retry NOT stripe's", "stripe OR sub-agent webhook",
+		"retry NOT stripe's", "user's webhook — retry", "A.N.D OR webhook", "stripe OR sub-agent webhook",
 	} {
 		results, err := db.Search(Query{Text: q})
 		if err != nil {
@@ -168,7 +172,7 @@ func TestSearch_PunctuatedWordMatchesOtherSpellings(t *testing.T) {
 			t.Errorf("Search(%q) returned %d sessions, want sess-a", q, len(results))
 		}
 	}
-	results, err := db.Search(Query{Text: "webhook NOT sub-agent retry"})
+	results, err := db.Search(Query{Text: "webhook NOT sub-agent — retry"})
 	if err != nil {
 		t.Fatal(err)
 	}
