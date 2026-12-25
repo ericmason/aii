@@ -243,7 +243,7 @@ func apply(db *store.DB, b source.Batch, verbose bool) error {
 		return tx.Commit()
 	}
 
-	if b.StaleSessionUID != "" && b.StaleSessionUID != b.Session.UID {
+	if b.StaleSessionUID != "" {
 		if err := db.DeleteSessionAtPathTx(tx, b.Session.Agent, b.StaleSessionUID, b.State.SourcePath); err != nil {
 			return fmt.Errorf("delete stale session: %w", err)
 		}

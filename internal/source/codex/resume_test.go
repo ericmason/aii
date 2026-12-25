@@ -162,3 +162,56 @@ func TestHistorySessionsAreNeverDeleted(t *testing.T) {
 		}
 	}
 }
+
+// A full index has to apply redaction to a session indexed without it,
+// and must not swap a rollout's messages for the one history prompt.
+func TestFullHistoryReadReplacesListedSessions(t *testing.T) {
+	db := openDB(t)
+	path := filepath.Join(t.TempDir(), "history.jsonl")
+	write(t, path, historyLineFor("a", "key AKIAIOSFODNN7EXAMPLE end")+historyLineFor("r", "prompt"))
+	indexHistory(t, db, path, false) // without redaction
+	r, err := db.SessionByUID("codex", "r")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.DB.Exec(`INSERT INTO messages (session_id, ordinal, role, content) VALUES (?, 1, 'assistant', 'answer')`, r.ID); err != nil {
+		t.Fatal(err)
+	}
+	src := []srcpkg.Source{historySource{New(), path}}
+	if _, err := indexer.Run(context.Background(), db, src, indexer.Options{Full: true, Redact: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	want := "key [REDACTED:aws-access-token] end"
+	if title, got := messages(t, db, "a"); title != want || !slices.Equal(got, []string{want}) {
+		t.Errorf("title %q, messages %q, want %q", title, got, want)
+	}
+	if _, got := messages(t, db, "r"); !slices.Equal(got, []string{"prompt", "answer"}) {
+		t.Errorf("rollout session holds %q", got)
+	}
+}
+
+// Older index runs could file later parts of a rollout under another id
+// found there. Reading what was added since must leave that row alone.
+func TestResumedRolloutKeepsMessagesUnderAnotherID(t *testing.T) {
+	db := openDB(t)
+	path := filepath.Join(t.TempDir(), "rollout-r.jsonl")
+	text := metaLine("r", "") + msgLine("user", "one")
+	write(t, path, text)
+	index(t, db, path, false)
+	id, err := db.UpsertSession(&store.Session{Agent: "codex", UID: "other", SourcePath: path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.DB.Exec(`INSERT INTO messages (session_id, ordinal, role, content) VALUES (?, 0, 'user', 'two')`, id); err != nil {
+		t.Fatal(err)
+	}
+	write(t, path, text+metaLine("other", "")+msgLine("user", "three"))
+	index(t, db, path, false)
+	if _, got := messages(t, db, "other"); !slices.Equal(got, []string{"two"}) {
+		t.Errorf("other session holds %q", got)
+	}
+	if _, got := messages(t, db, "r"); !slices.Equal(got, []string{"one", "three"}) {
+		t.Errorf("session r holds %q", got)
+	}
+}

@@ -313,7 +313,7 @@ func (s *Source) scanRolloutFile(ctx context.Context, db *store.DB, full bool, o
 			// A forked session's rollout repeats its parent's
 			// session_meta after its own; the first one names this file.
 			if sessionUID != "" {
-				if parentUID == "" && meta.ID != sessionUID {
+				if startOffset == 0 && parentUID == "" && meta.ID != sessionUID {
 					parentUID = meta.ID
 				}
 				continue
@@ -647,7 +647,7 @@ func (s *Source) scanHistory(ctx context.Context, db *store.DB, full bool, out c
 	full = srcpkg.FullForFile(full, prev)
 
 	// Codex trims this file, and the index may then hold the only copy of
-	// a session. So reading it again from the start deletes nothing.
+	// a session. So a full read replaces only the sessions still in it.
 	startOffset := int64(0)
 	if prev != nil && !full && size >= prev.Size {
 		if size == prev.Size && mtimeNs == prev.MtimeNs {
@@ -673,13 +673,16 @@ func (s *Source) scanHistory(ctx context.Context, db *store.DB, full bool, out c
 	readOffset := startOffset
 	lastLineStart := startOffset
 
-	sessionExists := func(uid string) (bool, error) {
-		var n int
-		err := db.DB.QueryRow(`SELECT 1 FROM sessions WHERE session_uid = ? LIMIT 1`, uid).Scan(&n)
+	// A session from this file has one message. One with more has a
+	// rollout, which a full read must not replace with a single prompt.
+	lookUp := func(uid string) (exists, onlyHere bool, err error) {
+		err = db.DB.QueryRow(`
+			SELECT source_path = ? AND (SELECT COUNT(*) FROM messages WHERE session_id = s.id) <= 1
+			FROM sessions s WHERE agent = 'codex' AND session_uid = ?`, absPath, uid).Scan(&onlyHere)
 		if errors.Is(err, sql.ErrNoRows) {
-			return false, nil
+			return false, false, nil
 		}
-		return err == nil, err
+		return err == nil, onlyHere, err
 	}
 	sent := map[string]bool{} // sessions this run already emitted
 
@@ -727,14 +730,18 @@ func (s *Source) scanHistory(ctx context.Context, db *store.DB, full bool, out c
 		if sent[h.SessionID] {
 			continue
 		}
-		exists, err := sessionExists(h.SessionID)
+		exists, onlyHere, err := lookUp(h.SessionID)
 		if err != nil {
 			return fmt.Errorf("look up session: %w", err)
 		}
-		if exists {
+		if exists && !(full && onlyHere) {
 			continue
 		}
 		sent[h.SessionID] = true
+		var replaces string
+		if exists {
+			replaces = h.SessionID
+		}
 
 		session := store.Session{
 			Agent:         "codex",
@@ -771,9 +778,10 @@ func (s *Source) scanHistory(ctx context.Context, db *store.DB, full bool, out c
 		case <-ctx.Done():
 			return ctx.Err()
 		case out <- srcpkg.Batch{
-			Session:  session,
-			Messages: []store.Message{msg},
-			State:    batchState,
+			Session:         session,
+			Messages:        []store.Message{msg},
+			State:           batchState,
+			StaleSessionUID: replaces,
 		}:
 		}
 	}

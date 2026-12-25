@@ -31,6 +31,7 @@ type Batch struct {
 	// older index runs wrongly filed this file's messages under (a
 	// forked Codex rollout stored under its parent's id). The indexer
 	// deletes that session's row for State.SourcePath before upserting.
+	// Session.UID here replaces what this file stored for the session.
 	StaleSessionUID string
 
 	// Truncate, when true, tells the indexer to delete any existing

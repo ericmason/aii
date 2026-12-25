@@ -130,7 +130,9 @@ per-session transactions.
 
 pi files are append-only and tail-follow by byte offset like the other JSONL sources. opencode, Gemini CLI, and Copilot Chat rewrite earlier messages in place, so aii re-reads a whole session when it changes (by row counts and update times for opencode, by file size and mtime for the others) and replaces what it had indexed for it.
 
-Incremental by default; `--full` wipes state and reindexes. A full run
+Incremental by default; `--full` reads every transcript again and
+replaces what it had indexed for it. Codex sessions that Codex has since
+trimmed from `history.jsonl` stay as they are. A full run
 then merges the full-text indexes, so they do not keep a copy of
 everything it replaced; run
 [`aii compact`](#aii-compact--shrink-the-database-file) afterwards to
