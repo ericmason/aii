@@ -51,6 +51,14 @@ called out under **Changed** when they happen.
   `ghp_`, and redacts exactly what it did before.
 
 ### Fixed
+- `aii index` keeps every message of a Codex session that grows between
+  runs. Before, it numbered new messages from 0 again and dropped those
+  whose number was taken, lost a line that was half-written when it ran,
+  and changed the session's title to a later prompt. To get back what
+  earlier versions dropped, run `aii index --source codex --full`.
+- `aii index` keeps Codex sessions that it knows only from
+  `history.jsonl`. Before, `--full` deleted them, and so did a normal
+  run after Codex trimmed that file.
 - `aii search` finds words that contain punctuation, such as `store.go`,
   `my-plugin`, `ABC-123`, and `isn't`. Before, it removed the punctuation
   and looked only for `storego`, so a query with one of these words

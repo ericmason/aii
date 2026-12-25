@@ -5,7 +5,9 @@ package codex
 import (
 	"bufio"
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -36,13 +38,15 @@ func (s *Source) Scan(ctx context.Context, db *store.DB, full bool, out chan<- s
 		return fmt.Errorf("resolve home dir: %w", err)
 	}
 
+	// Sessions this run emitted. The database may not have them yet.
+	sent := map[string]bool{}
 	sessionsRoot := filepath.Join(home, ".codex", "sessions")
-	if err := s.scanRollouts(ctx, db, full, out, sessionsRoot); err != nil {
+	if err := s.scanRollouts(ctx, db, full, sent, out, sessionsRoot); err != nil {
 		return err
 	}
 
 	historyPath := filepath.Join(home, ".codex", "history.jsonl")
-	if err := s.scanHistory(ctx, db, full, out, historyPath); err != nil {
+	if err := s.scanHistory(ctx, db, full, sent, out, historyPath); err != nil {
 		return err
 	}
 	return nil
@@ -142,7 +146,7 @@ type functionCallOutputPayload struct {
 	Output string `json:"output"`
 }
 
-func (s *Source) scanRollouts(ctx context.Context, db *store.DB, full bool, out chan<- srcpkg.Batch, root string) error {
+func (s *Source) scanRollouts(ctx context.Context, db *store.DB, full bool, sent map[string]bool, out chan<- srcpkg.Batch, root string) error {
 	info, err := os.Stat(root)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -169,7 +173,7 @@ func (s *Source) scanRollouts(ctx context.Context, db *store.DB, full bool, out 
 		if !strings.HasPrefix(name, "rollout-") || !strings.HasSuffix(name, ".jsonl") {
 			return nil
 		}
-		if err := s.scanRolloutFile(ctx, db, full, out, path); err != nil {
+		if err := s.scanRolloutFile(ctx, db, full, sent, out, path); err != nil {
 			if err == context.Canceled || err == context.DeadlineExceeded {
 				return err
 			}
@@ -179,7 +183,7 @@ func (s *Source) scanRollouts(ctx context.Context, db *store.DB, full bool, out 
 	})
 }
 
-func (s *Source) scanRolloutFile(ctx context.Context, db *store.DB, full bool, out chan<- srcpkg.Batch, path string) error {
+func (s *Source) scanRolloutFile(ctx context.Context, db *store.DB, full bool, sent map[string]bool, out chan<- srcpkg.Batch, path string) error {
 	absPath, err := filepath.Abs(path)
 	if err != nil {
 		absPath = path
@@ -254,29 +258,13 @@ func (s *Source) scanRolloutFile(ctx context.Context, db *store.DB, full bool, o
 		lastTS        int64
 		readOffset    = startOffset
 		lastLineStart = startOffset
-		completeEOF   = false
 	)
 
-	// Determine ordinal base from DB. We don't know sessionUID yet when the
-	// file is resumed from mid-way, but session_meta appears on line 1 only.
-	// If startOffset > 0 we must look up via the existing session row before
-	// emitting messages. We do that lazily once we discover the UID.
-	ordinalBase := 0
-	ordinalKnown := false
-
-	lookupOrdinal := func(uid string) (int, error) {
-		if uid == "" {
-			return 0, nil
-		}
-		var n int64
-		err := db.DB.QueryRow(`
-			SELECT COALESCE(MAX(ordinal),-1)+1 FROM messages
-			WHERE session_id = (SELECT id FROM sessions WHERE agent='codex' AND session_uid=?)`, uid).Scan(&n)
-		if err != nil {
-			// No row or other error — default to 0.
-			return 0, nil
-		}
-		return int(n), nil
+	if startOffset > 0 {
+		// session_meta is on line 1, which an earlier run consumed. Older
+		// index runs stored a forked rollout under its parent's id, so
+		// the sessions table is only the fallback, below.
+		sessionUID, parentUID = rolloutMetaIDs(absPath)
 	}
 
 	for {
@@ -293,12 +281,8 @@ func (s *Source) scanRolloutFile(ctx context.Context, db *store.DB, full bool, o
 			readOffset += int64(len(lineBytes))
 		}
 		if err == io.EOF {
-			if len(lineBytes) == 0 {
-				completeEOF = true
-				break
-			}
-			// Incomplete trailing line — don't parse or advance lastLineStart.
-			completeEOF = true
+			// Text after the last newline may be a line still being written.
+			// lastLineStart stays before it, so the next run reads it whole.
 			break
 		}
 		if err != nil && err != io.EOF {
@@ -331,7 +315,7 @@ func (s *Source) scanRolloutFile(ctx context.Context, db *store.DB, full bool, o
 			// A forked session's rollout repeats its parent's
 			// session_meta after its own; the first one names this file.
 			if sessionUID != "" {
-				if parentUID == "" && meta.ID != sessionUID {
+				if startOffset == 0 && parentUID == "" && meta.ID != sessionUID {
 					parentUID = meta.ID
 				}
 				continue
@@ -360,15 +344,7 @@ func (s *Source) scanRolloutFile(ctx context.Context, db *store.DB, full bool, o
 			if !ok {
 				continue
 			}
-			if !ordinalKnown {
-				if truncate {
-					ordinalBase = 0
-				} else {
-					ordinalBase, _ = lookupOrdinal(sessionUID)
-				}
-				ordinalKnown = true
-			}
-			msg.Ordinal = ordinalBase + len(messages)
+			msg.Ordinal = len(messages)
 			msg.SourceOffset = lastLineStart - int64(len(lineBytes))
 			messages = append(messages, msg)
 			if ts > lastTS {
@@ -406,20 +382,6 @@ func (s *Source) scanRolloutFile(ctx context.Context, db *store.DB, full bool, o
 		}
 	}
 
-	// Determine new LastOffset: start of the incomplete tail if any, else
-	// current readOffset (EOF).
-	newLastOffset := lastLineStart
-	if completeEOF {
-		newLastOffset = readOffset
-	}
-
-	if sessionUID == "" && startOffset > 0 {
-		// Resuming a file whose session_meta was in the already-consumed
-		// prefix: read it from the file's first line. Older index runs
-		// stored a forked rollout under its parent's id, so the sessions
-		// table can't be trusted for those files.
-		sessionUID, parentUID = rolloutMetaIDs(absPath)
-	}
 	if sessionUID == "" {
 		// Fall back to the path-based lookup.
 		if prev != nil {
@@ -437,7 +399,7 @@ func (s *Source) scanRolloutFile(ctx context.Context, db *store.DB, full bool, o
 			SourcePath: absPath,
 			MtimeNs:    mtimeNs,
 			Size:       size,
-			LastOffset: newLastOffset,
+			LastOffset: lastLineStart,
 		}
 		select {
 		case <-ctx.Done():
@@ -445,6 +407,28 @@ func (s *Source) scanRolloutFile(ctx context.Context, db *store.DB, full bool, o
 		case out <- srcpkg.Batch{State: state, Truncate: truncate}:
 		}
 		return nil
+	}
+
+	sent[sessionUID] = true
+	if parentUID == sessionUID {
+		// Line 1 isn't a session_meta, so a later one named this file.
+		parentUID = ""
+	}
+
+	if !truncate {
+		// The session may have messages already, from this file or from
+		// another one. Number the new ones after them, and keep the title,
+		// which comes from the session's first prompt.
+		next, storedTitle, err := storedProgress(db, sessionUID)
+		if err != nil {
+			return fmt.Errorf("read stored session: %w", err)
+		}
+		for i := range messages {
+			messages[i].Ordinal += next
+		}
+		if storedTitle != "" {
+			title = storedTitle
+		}
 	}
 
 	// Key each running total by its file and line byte offset, so reading
@@ -484,7 +468,7 @@ func (s *Source) scanRolloutFile(ctx context.Context, db *store.DB, full bool, o
 		SourcePath: absPath,
 		MtimeNs:    mtimeNs,
 		Size:       size,
-		LastOffset: newLastOffset,
+		LastOffset: lastLineStart,
 	}
 
 	select {
@@ -617,6 +601,19 @@ func rolloutMetaIDs(path string) (own, parent string) {
 	return own, ""
 }
 
+// storedProgress returns the number the next message of a stored session
+// gets, and the session's title. Both are zero for an unknown session.
+func storedProgress(db *store.DB, uid string) (next int, title string, err error) {
+	err = db.DB.QueryRow(`
+		SELECT COALESCE(s.title, ''),
+		       (SELECT COALESCE(MAX(ordinal), -1) + 1 FROM messages WHERE session_id = s.id)
+		FROM sessions s WHERE s.agent = 'codex' AND s.session_uid = ?`, uid).Scan(&title, &next)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, "", nil
+	}
+	return next, title, err
+}
+
 func sessionUIDFromPath(db *store.DB, path string) (string, error) {
 	var uid string
 	err := db.DB.QueryRow(`SELECT session_uid FROM sessions WHERE source_path = ? AND agent='codex' LIMIT 1`, path).Scan(&uid)
@@ -636,7 +633,7 @@ type historyLine struct {
 	Text      string `json:"text"`
 }
 
-func (s *Source) scanHistory(ctx context.Context, db *store.DB, full bool, out chan<- srcpkg.Batch, path string) error {
+func (s *Source) scanHistory(ctx context.Context, db *store.DB, full bool, sent map[string]bool, out chan<- srcpkg.Batch, path string) error {
 	absPath, err := filepath.Abs(path)
 	if err != nil {
 		absPath = path
@@ -657,22 +654,14 @@ func (s *Source) scanHistory(ctx context.Context, db *store.DB, full bool, out c
 	}
 	full = srcpkg.FullForFile(full, prev)
 
-	truncate := false
+	// Codex trims this file, and the index may then hold the only copy of
+	// a session. So a full read replaces only the sessions still in it.
 	startOffset := int64(0)
-	if prev != nil {
-		if size < prev.Size {
-			truncate = true
-			startOffset = 0
-		} else {
-			if !full && size == prev.Size && mtimeNs == prev.MtimeNs {
-				return nil
-			}
-			startOffset = prev.LastOffset
+	if prev != nil && !full && size >= prev.Size {
+		if size == prev.Size && mtimeNs == prev.MtimeNs {
+			return nil
 		}
-	}
-	if full {
-		truncate = true
-		startOffset = 0
+		startOffset = prev.LastOffset
 	}
 
 	f, err := os.Open(path)
@@ -691,15 +680,19 @@ func (s *Source) scanHistory(ctx context.Context, db *store.DB, full bool, out c
 
 	readOffset := startOffset
 	lastLineStart := startOffset
-	completeEOF := false
 
-	sessionExists := func(uid string) (bool, error) {
-		var n int
-		err := db.DB.QueryRow(`SELECT 1 FROM sessions WHERE session_uid = ? LIMIT 1`, uid).Scan(&n)
-		if err != nil {
-			return false, nil //nolint:nilerr
+	// fromLine reports whether the stored session holds only the message
+	// that line h gave it. If Codex trimmed that line, or a rollout added
+	// messages, a full read must not replace them.
+	lookUp := func(h historyLine) (exists, fromLine bool, err error) {
+		err = db.DB.QueryRow(`
+			SELECT source_path = ? AND NOT EXISTS (
+				SELECT 1 FROM messages WHERE session_id = s.id AND NOT (ordinal = 0 AND COALESCE(ts, 0) = ?))
+			FROM sessions s WHERE agent = 'codex' AND session_uid = ?`, absPath, h.TS, h.SessionID).Scan(&fromLine)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, false, nil
 		}
-		return true, nil
+		return err == nil, fromLine, err
 	}
 
 	for {
@@ -716,11 +709,8 @@ func (s *Source) scanHistory(ctx context.Context, db *store.DB, full bool, out c
 			readOffset += int64(len(lineBytes))
 		}
 		if err == io.EOF {
-			if len(lineBytes) == 0 {
-				completeEOF = true
-				break
-			}
-			completeEOF = true
+			// Text after the last newline may be a line still being written.
+			// lastLineStart stays before it, so the next run reads it whole.
 			break
 		}
 		if err != nil && err != io.EOF {
@@ -746,9 +736,20 @@ func (s *Source) scanHistory(ctx context.Context, db *store.DB, full bool, out c
 			strings.HasPrefix(h.Text, "<turn_aborted>") {
 			continue
 		}
-		exists, _ := sessionExists(h.SessionID)
-		if exists {
+		if sent[h.SessionID] {
 			continue
+		}
+		exists, fromLine, err := lookUp(h)
+		if err != nil {
+			return fmt.Errorf("look up session: %w", err)
+		}
+		if exists && !(full && fromLine) {
+			continue
+		}
+		sent[h.SessionID] = true
+		var replaces string
+		if exists {
+			replaces = h.SessionID
 		}
 
 		session := store.Session{
@@ -786,19 +787,12 @@ func (s *Source) scanHistory(ctx context.Context, db *store.DB, full bool, out c
 		case <-ctx.Done():
 			return ctx.Err()
 		case out <- srcpkg.Batch{
-			Session:  session,
-			Messages: []store.Message{msg},
-			State:    batchState,
-			Truncate: truncate && lineStart == startOffset,
+			Session:         session,
+			Messages:        []store.Message{msg},
+			State:           batchState,
+			StaleSessionUID: replaces,
 		}:
 		}
-		// Only truncate once, on the first emitted batch.
-		truncate = false
-	}
-
-	finalOffset := lastLineStart
-	if completeEOF {
-		finalOffset = readOffset
 	}
 
 	// Emit a trailing state-only batch so the file-level offset is always
@@ -807,12 +801,12 @@ func (s *Source) scanHistory(ctx context.Context, db *store.DB, full bool, out c
 		SourcePath: absPath,
 		MtimeNs:    mtimeNs,
 		Size:       size,
-		LastOffset: finalOffset,
+		LastOffset: lastLineStart,
 	}
 	select {
 	case <-ctx.Done():
 		return ctx.Err()
-	case out <- srcpkg.Batch{State: state, Truncate: truncate}:
+	case out <- srcpkg.Batch{State: state}:
 	}
 	return nil
 }

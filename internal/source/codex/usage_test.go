@@ -21,7 +21,7 @@ type fileSource struct {
 
 func (f fileSource) Name() string { return "codex" }
 func (f fileSource) Scan(ctx context.Context, db *store.DB, full bool, out chan<- srcpkg.Batch) error {
-	return f.s.scanRolloutFile(ctx, db, full, out, f.path)
+	return f.s.scanRolloutFile(ctx, db, full, map[string]bool{}, out, f.path)
 }
 
 func metaLine(id, extra string) string {
