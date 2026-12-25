@@ -46,12 +46,16 @@ called out under **Changed** when they happen.
 - The README's "zero network" promise is now "local-first": indexing,
   search, and MCP still work fully offline and nothing leaves your
   machine unless you explicitly enable `aii sync` (or `aii ask`).
+- `aii index` uses much less CPU. Redaction runs a secret pattern only
+  on messages that contain a fixed string the pattern needs, such as
+  `ghp_`, and redacts exactly what it did before.
 
 ### Fixed
-- `aii index` no longer logs that Cursor or opencode isn't installed.
-  The scheduled job wrote three of these lines to `cron.log` on every
-  run. `aii index --verbose` still shows them. An opencode
-  folder that can't be read is now reported as an error.
+- `aii search` finds words that contain punctuation, such as `store.go`,
+  `my-plugin`, `ABC-123`, and `isn't`. Before, it removed the punctuation
+  and looked only for `storego`, so a query with one of these words
+  often returned nothing. It still finds the spelling without the
+  punctuation: `sub-agent` also finds `subagent`.
 - `aii search --role user` on Claude Code sessions no longer returns
   tool output and text Claude Code wrote on your behalf. Tool results
   are now role `tool`, as they already were for Codex, pi, Cline,
@@ -81,6 +85,10 @@ called out under **Changed** when they happen.
   call. `aii mcp` now marks every
   tool as read-only, non-destructive, and idempotent, and as reading
   only the local index.
+- `aii index` no longer logs that Cursor or opencode isn't installed.
+  The scheduled job wrote three of these lines to `cron.log` on every
+  run. `aii index --verbose` still shows them. An opencode
+  folder that can't be read is now reported as an error.
 
 ## [0.6.3] - 2026-11-10
 

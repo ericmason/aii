@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"unicode"
 )
 
 type Query struct {
@@ -377,9 +378,10 @@ func (d *DB) RangeRows(sessionID int64, fromOrdinal, toOrdinal int) ([]Row, erro
 
 // normalizeMatch turns a free-form user query into an FTS5 MATCH string.
 // Quoted phrases survive as phrases; bare words become prefix terms so
-// typing "auth" also matches "authorize", "authentication", etc. Non-
-// alphanumeric runes in bare words are stripped — this keeps special
-// FTS5 syntax (parens/colons/stars) from detonating on user input.
+// typing "auth" also matches "authorize", "authentication", etc.
+// Punctuation around a bare word is stripped and a word with punctuation
+// inside is quoted, so FTS5 syntax (parens/colons/stars) in user input is
+// plain text.
 // Uppercase AND, OR, and NOT between two terms pass through as boolean
 // operators; anywhere else they're dropped, except that a NOT with no
 // term before it also drops the term after it, so "NOT x" matches
@@ -394,6 +396,10 @@ func normalizeMatch(q string) string {
 		case ftsKeywords[it.text]:
 			// A bare NEAR* or OR* is a syntax error; quoting makes it a term.
 			return `"` + it.text + `"*`
+		case strings.IndexFunc(it.text, isWordPunct) >= 0:
+			// The tokenizer splits stored text at punctuation, so
+			// "store.go"* looks for "store" followed by "go...".
+			return orJoined(it.text, "*")
 		default:
 			return it.text + "*"
 		}
@@ -420,7 +426,10 @@ func normalizeMatchTrigram(q string) string {
 		if len([]rune(it.text)) < 3 {
 			return ""
 		}
-		return `"` + it.text + `"`
+		if it.phrase {
+			return `"` + it.text + `"`
+		}
+		return orJoined(it.text, "")
 	})
 	if dropped {
 		for _, it := range items {
@@ -475,7 +484,39 @@ func tokenizeMatch(q string) []matchItem {
 		}
 		i = j - 1
 	}
+	// A dash or an arrow between words says nothing about what to find,
+	// and an operator next to it belongs to the word that follows.
+	noWord := func(it matchItem) bool { return !it.op && !hasWord(it.text) }
+	if slices.ContainsFunc(items, func(it matchItem) bool { return !it.op && !noWord(it) }) {
+		items = slices.DeleteFunc(items, noWord)
+	}
 	return items
+}
+
+// orJoined quotes word and, when that spells something else, adds OR the
+// word without its punctuation: "sub-agent" also finds "subagent", and
+// "user's" also finds "users". A joined form under three characters would
+// match too much to be useful. star is "*" for a prefix match, or "".
+func orJoined(word, star string) string {
+	joined := strings.Map(func(r rune) rune {
+		if isWordPunct(r) {
+			return -1
+		}
+		return r
+	}, word)
+	term := `"` + word + `"` + star
+	if joined == word || len([]rune(joined)) < 3 {
+		return term
+	}
+	return "(" + term + ` OR "` + joined + `"` + star + ")"
+}
+
+// hasWord reports whether s has a letter or a digit, which is what the
+// porter index makes words of.
+func hasWord(s string) bool {
+	return strings.IndexFunc(s, func(r rune) bool {
+		return unicode.In(r, unicode.L, unicode.N, unicode.Co)
+	}) >= 0
 }
 
 // joinMatch renders items into a MATCH expression. render returns "" to
@@ -485,12 +526,21 @@ func tokenizeMatch(q string) []matchItem {
 // kept term before it drops the next term too. dropped reports whether
 // any term was dropped.
 func joinMatch(items []matchItem, render func(matchItem) string) (expr string, dropped bool) {
-	var out []string
+	var out, run []string // run holds the terms since the last operator
+	endRun := func() {
+		if strings.Contains(strings.Join(run, " "), "(") && len(run) > 1 {
+			// FTS5 allows no implicit AND next to a parenthesis. The outer
+			// pair keeps the grouping that implicit AND has.
+			run = []string{"(" + strings.Join(run, " AND ") + ")"}
+		}
+		out = append(out, run...)
+		run = nil
+	}
 	pendingOp := ""
 	skipNext := false
 	for _, it := range items {
 		if it.op {
-			if len(out) > 0 {
+			if len(out)+len(run) > 0 {
 				pendingOp = it.text
 			} else if it.text == "NOT" {
 				skipNext = true
@@ -505,24 +555,36 @@ func joinMatch(items []matchItem, render func(matchItem) string) (expr string, d
 			continue
 		}
 		if pendingOp != "" {
+			endRun()
 			out = append(out, pendingOp)
 			pendingOp = ""
 		}
-		out = append(out, term)
+		run = append(run, term)
 	}
+	endRun()
 	return strings.Join(out, " "), dropped
 }
 
 func isSpace(r rune) bool { return r == ' ' || r == '\t' || r == '\n' || r == '\r' }
 
+// isWordPunct reports whether r is punctuation or a symbol rather than
+// part of a word. Every non-ASCII rune counts as part of a word.
+func isWordPunct(r rune) bool {
+	return r != '_' && r <= 127 &&
+		(r < '0' || r > '9') && (r < 'a' || r > 'z') && (r < 'A' || r > 'Z')
+}
+
+// sanitizeToken strips the punctuation around a bare word. A quote or
+// control character inside it becomes a space, which splits the word
+// where the index does.
 func sanitizeToken(s string) string {
-	var b strings.Builder
-	for _, r := range s {
-		if r == '_' || (r >= '0' && r <= '9') || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r > 127 {
-			b.WriteRune(r)
+	s = strings.Map(func(r rune) rune {
+		if r == '"' || r < ' ' {
+			return ' '
 		}
-	}
-	return b.String()
+		return r
+	}, s)
+	return strings.TrimFunc(s, isWordPunct)
 }
 
 func sanitizePhrase(s string) string {
