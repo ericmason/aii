@@ -37,7 +37,12 @@ the binary to the path the user actually runs from:
 ```bash
 go build -o ~/.local/bin/aii ./cmd/aii
 aii version   # confirm the new version is live
+aii cron install   # reload the scheduled index job
 ```
+
+Without the reload, launchd can refuse to start the new binary (`last exit
+reason = OS_REASON_CODESIGNING` in `launchctl print
+gui/$(id -u)/com.aii.index`), and nothing indexes on schedule.
 
 The release script tags GitHub but does not touch the local binary,
 and `~/.local/bin/aii` (not `~/go/bin/aii`) is what's on PATH. Skipping
