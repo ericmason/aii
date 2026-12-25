@@ -193,3 +193,17 @@ func TestWorkspaceDBWithoutComposerRowIsSilent(t *testing.T) {
 		}
 	}
 }
+
+// Cursor with workspaces but no global database is worth a line: nothing
+// was indexed and nothing else says why.
+func TestMissingGlobalDBIsReportedWhenCursorIsInstalled(t *testing.T) {
+	root := t.TempDir()
+	addWorkspaceDB(t, root, "abc", `CREATE TABLE ItemTable (key TEXT, value BLOB)`)
+
+	out := runScan(t, root, false)
+	for _, want := range []string{"cursor: found 1 workspaces", "cursor: global DB not present"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("log is missing %q:\n%s", want, out)
+		}
+	}
+}

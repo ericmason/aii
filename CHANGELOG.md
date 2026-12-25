@@ -93,6 +93,10 @@ called out under **Changed** when they happen.
   call. `aii mcp` now marks every
   tool as read-only, non-destructive, and idempotent, and as reading
   only the local index.
+- `aii index` no longer logs that Cursor or opencode isn't installed.
+  The scheduled job wrote three of these lines to `cron.log` on every
+  run. `aii index --verbose` still shows them. An opencode
+  folder that can't be read is now reported as an error.
 
 ## [0.6.3] - 2026-11-10
 

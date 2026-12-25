@@ -33,7 +33,9 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"net/url"
 	"os"
@@ -41,6 +43,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ericmason/aii/internal/logx"
 	"github.com/ericmason/aii/internal/source"
 	"github.com/ericmason/aii/internal/store"
 
@@ -109,6 +112,8 @@ func (s *Source) dbPaths() []string {
 	var out []string
 	if _, err := os.Stat(filepath.Join(dataDir, "opencode.db")); err == nil {
 		out = append(out, filepath.Join(dataDir, "opencode.db"))
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		log.Printf("opencode: %v", err)
 	}
 	more, _ := filepath.Glob(filepath.Join(dataDir, "opencode-*.db"))
 	return append(out, more...)
@@ -119,7 +124,7 @@ func (s *Source) dbPaths() []string {
 func (s *Source) Scan(ctx context.Context, db *store.DB, full bool, out chan<- source.Batch) error {
 	paths := s.dbPaths()
 	if len(paths) == 0 {
-		log.Printf("opencode: no database found, nothing to scan")
+		logx.Verbosef("opencode: no database found, nothing to scan")
 		return nil
 	}
 	for _, p := range paths {
