@@ -89,12 +89,18 @@ func (s *Source) Scan(ctx context.Context, db *store.DB, full bool, out chan<- s
 	}
 
 	wsMap, wsCount := s.buildWorkspaceMap(ctx, root)
-	logx.Verbosef("cursor: found %d workspaces, %d composer->workspace mappings", wsCount, len(wsMap))
+	// With no workspaces Cursor isn't installed, which isn't worth a line
+	// on every scheduled run.
+	logf := log.Printf
+	if wsCount == 0 {
+		logf = logx.Verbosef
+	}
+	logf("cursor: found %d workspaces, %d composer->workspace mappings", wsCount, len(wsMap))
 
 	globalDB := filepath.Join(root, "globalStorage", "state.vscdb")
 	if _, err := os.Stat(globalDB); err != nil {
 		if os.IsNotExist(err) {
-			logx.Verbosef("cursor: global DB not present at %s, nothing to scan", globalDB)
+			logf("cursor: global DB not present at %s, nothing to scan", globalDB)
 			return nil
 		}
 		return fmt.Errorf("stat global DB: %w", err)

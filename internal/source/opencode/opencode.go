@@ -33,7 +33,9 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"net/url"
 	"os"
@@ -110,6 +112,8 @@ func (s *Source) dbPaths() []string {
 	var out []string
 	if _, err := os.Stat(filepath.Join(dataDir, "opencode.db")); err == nil {
 		out = append(out, filepath.Join(dataDir, "opencode.db"))
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		log.Printf("opencode: %v", err)
 	}
 	more, _ := filepath.Glob(filepath.Join(dataDir, "opencode-*.db"))
 	return append(out, more...)

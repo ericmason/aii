@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/ericmason/aii/internal/indexer"
+	"github.com/ericmason/aii/internal/source/aider"
 	"github.com/ericmason/aii/internal/store"
 )
 
@@ -17,6 +18,13 @@ func TestIndexLogsNothingForAgentsNotInstalled(t *testing.T) {
 	home := t.TempDir()
 	for _, name := range []string{"HOME", "USERPROFILE", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "APPDATA", "LOCALAPPDATA"} {
 		t.Setenv(name, home)
+	}
+	// These point a source at real sessions, wherever HOME is.
+	for _, name := range []string{
+		"OPENCODE_DB", "PI_CODING_AGENT_SESSION_DIR", "PI_CODING_AGENT_DIR", "GEMINI_CLI_HOME",
+		"VSCODE_PORTABLE", "CLINE_DATA_DIR", "CLINE_DIR", aider.RootsEnv,
+	} {
+		t.Setenv(name, "")
 	}
 	db, err := store.OpenForIndex(filepath.Join(home, "aii.db"))
 	if err != nil {

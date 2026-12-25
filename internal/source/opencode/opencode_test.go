@@ -3,6 +3,7 @@ package opencode
 import (
 	"context"
 	"database/sql"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -285,6 +286,27 @@ func TestDBPaths(t *testing.T) {
 	t.Setenv("XDG_DATA_HOME", "/tmp/xdg")
 	if d := DefaultDataDir(); d != filepath.Join("/tmp/xdg", "opencode") {
 		t.Errorf("DefaultDataDir = %q", d)
+	}
+}
+
+func TestUnreadableDataDirIsReported(t *testing.T) {
+	if os.Getuid() <= 0 {
+		t.Skip("needs a user that file modes apply to")
+	}
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(dir, 0o700) })
+	t.Setenv("OPENCODE_DB", "")
+	var logged strings.Builder
+	prev := log.Writer()
+	log.SetOutput(&logged)
+	defer log.SetOutput(prev)
+
+	(&Source{DataDir: dir}).dbPaths()
+	if !strings.Contains(logged.String(), "permission denied") {
+		t.Errorf("logged %q, want the permission error", logged.String())
 	}
 }
 
