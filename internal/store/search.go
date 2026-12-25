@@ -389,7 +389,7 @@ func (d *DB) RangeRows(sessionID int64, fromOrdinal, toOrdinal int) ([]Row, erro
 func normalizeMatch(q string) string {
 	out, _ := joinMatch(tokenizeMatch(q), func(it matchItem) string {
 		switch {
-		case !hasWord(it.text):
+		case it.text == "":
 			return ""
 		case it.phrase:
 			return `"` + it.text + `"`
@@ -484,6 +484,12 @@ func tokenizeMatch(q string) []matchItem {
 		}
 		i = j - 1
 	}
+	// A dash or an arrow between words says nothing about what to find,
+	// and an operator next to it belongs to the word that follows.
+	noWord := func(it matchItem) bool { return !it.op && !hasWord(it.text) }
+	if slices.ContainsFunc(items, func(it matchItem) bool { return !it.op && !noWord(it) }) {
+		items = slices.DeleteFunc(items, noWord)
+	}
 	return items
 }
 
@@ -505,8 +511,8 @@ func orJoined(word, star string) string {
 	return "(" + term + ` OR "` + joined + `"` + star + ")"
 }
 
-// hasWord reports whether the porter index sees a word in s. A term
-// without one, such as a dash between words, would match nothing.
+// hasWord reports whether s has a letter or a digit, which is what the
+// porter index makes words of.
 func hasWord(s string) bool {
 	return strings.IndexFunc(s, func(r rune) bool {
 		return unicode.In(r, unicode.L, unicode.N, unicode.Co)

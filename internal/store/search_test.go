@@ -25,7 +25,7 @@ func TestNormalizeMatch(t *testing.T) {
 		{`auth OR AND token`, `auth* AND token*`},
 		{`NOT`, `""`},
 		{`auth OR !!!`, `auth*`},
-		{`auth NOT !!! token`, `auth* token*`},
+		{`auth NOT !!! token`, `auth* NOT token*`},
 		{`NOT auth`, `""`},
 		{`NOT auth token`, `token*`},
 		// Lowercase operator words are ordinary search terms.
@@ -39,6 +39,9 @@ func TestNormalizeMatch(t *testing.T) {
 		// The index sees no word in a dash or an arrow, so it is dropped.
 		{`auth — login →`, `auth* login*`},
 		{`auth NOT —`, `auth*`},
+		{`auth OR → login`, `auth* OR login*`},
+		{`auth — 404`, `auth* 404*`},
+		{`🤖`, `🤖*`},
 		{`isn't fixed.`, `(("isn't"* OR "isnt"*) AND fixed*)`},
 		{`auth NOT sub-agent log OR x`, `auth* NOT (("sub-agent"* OR "subagent"*) AND log*) OR x*`},
 		{`snake_case`, `snake_case*`},
@@ -46,7 +49,7 @@ func TestNormalizeMatch(t *testing.T) {
 		// Unicode letters survive (anything > 127 is preserved).
 		{`café`, `café*`},
 		// Quoted phrases pass punctuation through (sanitizePhrase only strips quotes).
-		{`"!!!"`, `""`},
+		{`"!!!"`, `"!!!"`},
 	}
 	for _, c := range cases {
 		if got := normalizeMatch(c.in); got != c.want {
