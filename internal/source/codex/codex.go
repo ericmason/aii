@@ -5,7 +5,9 @@ package codex
 import (
 	"bufio"
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -254,29 +256,22 @@ func (s *Source) scanRolloutFile(ctx context.Context, db *store.DB, full bool, o
 		lastTS        int64
 		readOffset    = startOffset
 		lastLineStart = startOffset
-		completeEOF   = false
+		ordinalBase   int
 	)
 
-	// Determine ordinal base from DB. We don't know sessionUID yet when the
-	// file is resumed from mid-way, but session_meta appears on line 1 only.
-	// If startOffset > 0 we must look up via the existing session row before
-	// emitting messages. We do that lazily once we discover the UID.
-	ordinalBase := 0
-	ordinalKnown := false
-
-	lookupOrdinal := func(uid string) (int, error) {
-		if uid == "" {
-			return 0, nil
+	if startOffset > 0 {
+		// session_meta is on line 1, which an earlier run consumed. Read
+		// the id from there: the new messages are numbered after the
+		// stored ones. Older index runs stored a forked rollout under its
+		// parent's id, so the sessions table is only the fallback.
+		sessionUID, parentUID = rolloutMetaIDs(absPath)
+		if sessionUID == "" {
+			sessionUID, _ = sessionUIDFromPath(db, absPath)
 		}
-		var n int64
-		err := db.DB.QueryRow(`
-			SELECT COALESCE(MAX(ordinal),-1)+1 FROM messages
-			WHERE session_id = (SELECT id FROM sessions WHERE agent='codex' AND session_uid=?)`, uid).Scan(&n)
+		ordinalBase, title, err = storedProgress(db, sessionUID)
 		if err != nil {
-			// No row or other error — default to 0.
-			return 0, nil
+			return fmt.Errorf("read stored session: %w", err)
 		}
-		return int(n), nil
 	}
 
 	for {
@@ -293,12 +288,8 @@ func (s *Source) scanRolloutFile(ctx context.Context, db *store.DB, full bool, o
 			readOffset += int64(len(lineBytes))
 		}
 		if err == io.EOF {
-			if len(lineBytes) == 0 {
-				completeEOF = true
-				break
-			}
-			// Incomplete trailing line — don't parse or advance lastLineStart.
-			completeEOF = true
+			// Text after the last newline is a line still being written.
+			// lastLineStart stays before it, so the next run reads it whole.
 			break
 		}
 		if err != nil && err != io.EOF {
@@ -360,14 +351,6 @@ func (s *Source) scanRolloutFile(ctx context.Context, db *store.DB, full bool, o
 			if !ok {
 				continue
 			}
-			if !ordinalKnown {
-				if truncate {
-					ordinalBase = 0
-				} else {
-					ordinalBase, _ = lookupOrdinal(sessionUID)
-				}
-				ordinalKnown = true
-			}
 			msg.Ordinal = ordinalBase + len(messages)
 			msg.SourceOffset = lastLineStart - int64(len(lineBytes))
 			messages = append(messages, msg)
@@ -406,20 +389,6 @@ func (s *Source) scanRolloutFile(ctx context.Context, db *store.DB, full bool, o
 		}
 	}
 
-	// Determine new LastOffset: start of the incomplete tail if any, else
-	// current readOffset (EOF).
-	newLastOffset := lastLineStart
-	if completeEOF {
-		newLastOffset = readOffset
-	}
-
-	if sessionUID == "" && startOffset > 0 {
-		// Resuming a file whose session_meta was in the already-consumed
-		// prefix: read it from the file's first line. Older index runs
-		// stored a forked rollout under its parent's id, so the sessions
-		// table can't be trusted for those files.
-		sessionUID, parentUID = rolloutMetaIDs(absPath)
-	}
 	if sessionUID == "" {
 		// Fall back to the path-based lookup.
 		if prev != nil {
@@ -437,7 +406,7 @@ func (s *Source) scanRolloutFile(ctx context.Context, db *store.DB, full bool, o
 			SourcePath: absPath,
 			MtimeNs:    mtimeNs,
 			Size:       size,
-			LastOffset: newLastOffset,
+			LastOffset: lastLineStart,
 		}
 		select {
 		case <-ctx.Done():
@@ -484,7 +453,7 @@ func (s *Source) scanRolloutFile(ctx context.Context, db *store.DB, full bool, o
 		SourcePath: absPath,
 		MtimeNs:    mtimeNs,
 		Size:       size,
-		LastOffset: newLastOffset,
+		LastOffset: lastLineStart,
 	}
 
 	select {
@@ -617,6 +586,19 @@ func rolloutMetaIDs(path string) (own, parent string) {
 	return own, ""
 }
 
+// storedProgress returns the number the next message of a stored session
+// gets, and the session's title. Both are zero for an unknown session.
+func storedProgress(db *store.DB, uid string) (next int, title string, err error) {
+	err = db.DB.QueryRow(`
+		SELECT COALESCE(s.title, ''),
+		       (SELECT COALESCE(MAX(ordinal), -1) + 1 FROM messages WHERE session_id = s.id)
+		FROM sessions s WHERE s.agent = 'codex' AND s.session_uid = ?`, uid).Scan(&title, &next)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, "", nil
+	}
+	return next, title, err
+}
+
 func sessionUIDFromPath(db *store.DB, path string) (string, error) {
 	var uid string
 	err := db.DB.QueryRow(`SELECT session_uid FROM sessions WHERE source_path = ? AND agent='codex' LIMIT 1`, path).Scan(&uid)
@@ -691,16 +673,20 @@ func (s *Source) scanHistory(ctx context.Context, db *store.DB, full bool, out c
 
 	readOffset := startOffset
 	lastLineStart := startOffset
-	completeEOF := false
 
+	// Reading from the start replaces the sessions stored from this file,
+	// so those don't count as existing: skipping them would delete them.
+	fromStart := truncate
 	sessionExists := func(uid string) (bool, error) {
 		var n int
-		err := db.DB.QueryRow(`SELECT 1 FROM sessions WHERE session_uid = ? LIMIT 1`, uid).Scan(&n)
-		if err != nil {
-			return false, nil //nolint:nilerr
+		err := db.DB.QueryRow(`SELECT 1 FROM sessions WHERE session_uid = ? AND (NOT ? OR source_path <> ?) LIMIT 1`,
+			uid, fromStart, absPath).Scan(&n)
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
 		}
-		return true, nil
+		return err == nil, err
 	}
+	sent := map[string]bool{} // sessions this run already emitted
 
 	for {
 		if err := ctx.Err(); err != nil {
@@ -716,11 +702,8 @@ func (s *Source) scanHistory(ctx context.Context, db *store.DB, full bool, out c
 			readOffset += int64(len(lineBytes))
 		}
 		if err == io.EOF {
-			if len(lineBytes) == 0 {
-				completeEOF = true
-				break
-			}
-			completeEOF = true
+			// Text after the last newline is a line still being written.
+			// lastLineStart stays before it, so the next run reads it whole.
 			break
 		}
 		if err != nil && err != io.EOF {
@@ -746,10 +729,17 @@ func (s *Source) scanHistory(ctx context.Context, db *store.DB, full bool, out c
 			strings.HasPrefix(h.Text, "<turn_aborted>") {
 			continue
 		}
-		exists, _ := sessionExists(h.SessionID)
+		if sent[h.SessionID] {
+			continue
+		}
+		exists, err := sessionExists(h.SessionID)
+		if err != nil {
+			return fmt.Errorf("look up session: %w", err)
+		}
 		if exists {
 			continue
 		}
+		sent[h.SessionID] = true
 
 		session := store.Session{
 			Agent:         "codex",
@@ -789,16 +779,11 @@ func (s *Source) scanHistory(ctx context.Context, db *store.DB, full bool, out c
 			Session:  session,
 			Messages: []store.Message{msg},
 			State:    batchState,
-			Truncate: truncate && lineStart == startOffset,
+			Truncate: truncate,
 		}:
 		}
 		// Only truncate once, on the first emitted batch.
 		truncate = false
-	}
-
-	finalOffset := lastLineStart
-	if completeEOF {
-		finalOffset = readOffset
 	}
 
 	// Emit a trailing state-only batch so the file-level offset is always
@@ -807,7 +792,7 @@ func (s *Source) scanHistory(ctx context.Context, db *store.DB, full bool, out c
 		SourcePath: absPath,
 		MtimeNs:    mtimeNs,
 		Size:       size,
-		LastOffset: finalOffset,
+		LastOffset: lastLineStart,
 	}
 	select {
 	case <-ctx.Done():
