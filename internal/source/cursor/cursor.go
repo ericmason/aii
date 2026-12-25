@@ -89,8 +89,8 @@ func (s *Source) Scan(ctx context.Context, db *store.DB, full bool, out chan<- s
 	}
 
 	wsMap, wsCount := s.buildWorkspaceMap(ctx, root)
-	// With no workspaces Cursor isn't installed, which isn't worth a line
-	// on every scheduled run.
+	// With no usable workspaces Cursor isn't installed or was never used,
+	// which isn't worth a line on every scheduled run.
 	logf := log.Printf
 	if wsCount == 0 {
 		logf = logx.Verbosef

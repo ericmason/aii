@@ -50,7 +50,8 @@ called out under **Changed** when they happen.
 ### Fixed
 - `aii index` no longer logs that Cursor or opencode isn't installed.
   The scheduled job wrote three of these lines to `cron.log` on every
-  run. `aii index --verbose` still shows them.
+  run. `aii index --verbose` still shows them. An opencode
+  folder that can't be read is now reported as an error.
 - `aii search --role user` on Claude Code sessions no longer returns
   tool output and text Claude Code wrote on your behalf. Tool results
   are now role `tool`, as they already were for Codex, pi, Cline,
