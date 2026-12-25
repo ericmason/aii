@@ -347,8 +347,9 @@ Query-string rules (applied by the normalizer):
   on porter, `"webhook" "auth"` on trigram.
 - Double-quoted phrases are preserved verbatim — `"api key rotation"`.
 - A word with punctuation inside is matched as written — `store.go` →
-  `"store.go"*`, which finds `store` followed by `go`. Punctuation
-  around a word is dropped.
+  `"store.go"*`, which finds `store` followed by `go` — or without the
+  punctuation, so `sub-agent` also finds `subagent`. Punctuation around a
+  word is dropped.
 - Uppercase `AND`, `OR`, and `NOT` between terms are boolean operators.
   Other FTS5 syntax (`NEAR`, `:`, parens) is treated as plain text.
 

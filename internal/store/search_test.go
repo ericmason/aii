@@ -30,12 +30,13 @@ func TestNormalizeMatch(t *testing.T) {
 		{`NOT auth token`, `token*`},
 		// Lowercase operator words are ordinary search terms.
 		{`this or that`, `this* or* that*`},
-		// A word with punctuation inside is a phrase: the index splits it
-		// at the punctuation too.
-		{`semi:colon`, `"semi:colon"*`},
-		{`codello-plugin`, `"codello-plugin"*`},
-		{`(internal/store/store.go),`, `"internal/store/store.go"*`},
-		{`isn't fixed.`, `"isn't"* fixed*`},
+		// A word with punctuation inside is a phrase, because the index
+		// splits it at the punctuation too, or the word without it.
+		{`semi:colon`, `("semi:colon"* OR semicolon*)`},
+		{`(store/store.go),`, `("store/store.go"* OR storestorego*)`},
+		{`a.b`, `"a.b"*`},
+		{`isn't fixed.`, `(("isn't"* OR isnt*) AND fixed*)`},
+		{`auth NOT sub-agent log OR x`, `auth* NOT (("sub-agent"* OR subagent*) AND log*) OR x*`},
 		{`snake_case`, `snake_case*`},
 		{`"un"closed`, `"un" closed*`},
 		// Unicode letters survive (anything > 127 is preserved).
@@ -99,7 +100,7 @@ func TestSanitizeToken(t *testing.T) {
 		{"has-dash", "has-dash"},
 		{"a.b.c.", "a.b.c"},
 		{"--since", "since"},
-		{`a"b`, "ab"},
+		{`a"b`, "a b"},
 		{"(foo)", "foo"},
 		{"café", "café"},
 		{"", ""},
@@ -146,5 +147,32 @@ func TestSearch_WordsWithPunctuation(t *testing.T) {
 		if len(results) != 1 || results[0].SessionID != want {
 			t.Errorf("Search(%q) returned %d sessions, want only sess-a", q, len(results))
 		}
+	}
+}
+
+// People write one word several ways, and sentences are full of
+// possessives, so the word without its punctuation has to match too.
+func TestSearch_PunctuatedWordMatchesOtherSpellings(t *testing.T) {
+	db := openTestDB(t)
+	want := seed(t, db, &Session{Agent: "codex", UID: "sess-a", StartedAt: 100, SourcePath: "/tmp/a.jsonl"},
+		[]Message{{Ordinal: 0, Role: "user", TS: 100, Content: "What is the webhook retry policy for each user? The subagent runs on nodejs."}})
+	for _, q := range []string{
+		"what's webhook retry", "user's webhook", "user(s)", "sub-agent", "Node.js", `retry"policy`,
+		"retry NOT stripe's", "stripe OR sub-agent webhook",
+	} {
+		results, err := db.Search(Query{Text: q})
+		if err != nil {
+			t.Fatalf("Search(%q): %v", q, err)
+		}
+		if len(results) != 1 || results[0].SessionID != want {
+			t.Errorf("Search(%q) returned %d sessions, want sess-a", q, len(results))
+		}
+	}
+	results, err := db.Search(Query{Text: "webhook NOT sub-agent retry"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(results) != 0 {
+		t.Errorf("NOT kept a session that has both excluded words")
 	}
 }

@@ -377,9 +377,10 @@ func (d *DB) RangeRows(sessionID int64, fromOrdinal, toOrdinal int) ([]Row, erro
 
 // normalizeMatch turns a free-form user query into an FTS5 MATCH string.
 // Quoted phrases survive as phrases; bare words become prefix terms so
-// typing "auth" also matches "authorize", "authentication", etc. Non-
-// alphanumeric runes in bare words are stripped — this keeps special
-// FTS5 syntax (parens/colons/stars) from detonating on user input.
+// typing "auth" also matches "authorize", "authentication", etc.
+// Punctuation around a bare word is stripped and a word with punctuation
+// inside is quoted, so FTS5 syntax (parens/colons/stars) in user input is
+// plain text.
 // Uppercase AND, OR, and NOT between two terms pass through as boolean
 // operators; anywhere else they're dropped, except that a NOT with no
 // term before it also drops the term after it, so "NOT x" matches
@@ -397,7 +398,7 @@ func normalizeMatch(q string) string {
 		case strings.IndexFunc(it.text, isWordPunct) >= 0:
 			// The tokenizer splits stored text at punctuation, so
 			// "store.go"* looks for "store" followed by "go...".
-			return `"` + it.text + `"*`
+			return orJoined(it.text, `"`+it.text+`"*`, "", "*")
 		default:
 			return it.text + "*"
 		}
@@ -424,7 +425,10 @@ func normalizeMatchTrigram(q string) string {
 		if len([]rune(it.text)) < 3 {
 			return ""
 		}
-		return `"` + it.text + `"`
+		if it.phrase {
+			return `"` + it.text + `"`
+		}
+		return orJoined(it.text, `"`+it.text+`"`, `"`, `"`)
 	})
 	if dropped {
 		for _, it := range items {
@@ -482,6 +486,22 @@ func tokenizeMatch(q string) []matchItem {
 	return items
 }
 
+// orJoined returns term, or term OR the word without its punctuation, so
+// "sub-agent" also finds "subagent" and "user's" also finds "users". A
+// joined form under three characters would match too much to be useful.
+func orJoined(word, term, before, after string) string {
+	joined := strings.Map(func(r rune) rune {
+		if isWordPunct(r) {
+			return -1
+		}
+		return r
+	}, word)
+	if joined == word || len([]rune(joined)) < 3 {
+		return term
+	}
+	return "(" + term + " OR " + before + joined + after + ")"
+}
+
 // joinMatch renders items into a MATCH expression. render returns "" to
 // drop a term. An operator is kept only when a kept term sits on each
 // side of it; of several operators in a row, the last one wins, and an
@@ -489,12 +509,21 @@ func tokenizeMatch(q string) []matchItem {
 // kept term before it drops the next term too. dropped reports whether
 // any term was dropped.
 func joinMatch(items []matchItem, render func(matchItem) string) (expr string, dropped bool) {
-	var out []string
+	var out, run []string // run holds the terms since the last operator
+	endRun := func() {
+		if strings.Contains(strings.Join(run, " "), "(") && len(run) > 1 {
+			// FTS5 allows no implicit AND next to a parenthesis. The outer
+			// pair keeps the grouping that implicit AND has.
+			run = []string{"(" + strings.Join(run, " AND ") + ")"}
+		}
+		out = append(out, run...)
+		run = nil
+	}
 	pendingOp := ""
 	skipNext := false
 	for _, it := range items {
 		if it.op {
-			if len(out) > 0 {
+			if len(out)+len(run) > 0 {
 				pendingOp = it.text
 			} else if it.text == "NOT" {
 				skipNext = true
@@ -509,11 +538,13 @@ func joinMatch(items []matchItem, render func(matchItem) string) (expr string, d
 			continue
 		}
 		if pendingOp != "" {
+			endRun()
 			out = append(out, pendingOp)
 			pendingOp = ""
 		}
-		out = append(out, term)
+		run = append(run, term)
 	}
+	endRun()
 	return strings.Join(out, " "), dropped
 }
 
@@ -526,12 +557,13 @@ func isWordPunct(r rune) bool {
 		(r < '0' || r > '9') && (r < 'a' || r > 'z') && (r < 'A' || r > 'Z')
 }
 
-// sanitizeToken strips the punctuation around a bare word, and any quotes
-// and control characters inside it.
+// sanitizeToken strips the punctuation around a bare word. A quote or
+// control character inside it becomes a space, which splits the word
+// where the index does.
 func sanitizeToken(s string) string {
 	s = strings.Map(func(r rune) rune {
 		if r == '"' || r < ' ' {
-			return -1
+			return ' '
 		}
 		return r
 	}, s)

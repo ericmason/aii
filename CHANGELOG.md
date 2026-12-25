@@ -50,8 +50,9 @@ called out under **Changed** when they happen.
 ### Fixed
 - `aii search` finds words that contain punctuation, such as `store.go`,
   `my-plugin`, `ABC-123`, and `isn't`. Before, it removed the punctuation
-  and looked for `storego`, so a query with one of these words almost
-  always returned nothing.
+  and looked only for `storego`, so a query with one of these words
+  often returned nothing. It still finds the spelling without the
+  punctuation: `sub-agent` also finds `subagent`.
 - `aii search --role user` on Claude Code sessions no longer returns
   tool output and text Claude Code wrote on your behalf. Tool results
   are now role `tool`, as they already were for Codex, pi, Cline,
