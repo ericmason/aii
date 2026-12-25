@@ -91,6 +91,9 @@ func TestLiteralCheckNeverSkipsAMatch(t *testing.T) {
 			if !r.mayMatch(foldASCII(text)) {
 				t.Errorf("%s matches %q, which has none of %q", p.id, text, r.literals)
 			}
+			if !HasSecret(text) {
+				t.Errorf("%s: HasSecret(%q) = false", p.id, text)
+			}
 			if matched == 1 {
 				if got, want := Redact(text), redactEveryRule(text); got != want {
 					t.Errorf("%s: Redact(%q) = %q, want %q", p.id, text, got, want)
@@ -126,6 +129,7 @@ func TestRequiredLiterals(t *testing.T) {
 		{`(?:abc)*x`, []string{"x"}},
 		{`(?:abc){0,2}[a-z]`, nil},
 		{`[a-z]{3}[|%][0-9]`, []string{"%", "|"}},
+		{`x[aé]yz`, []string{"yz"}},
 	} {
 		parsed, err := syntax.Parse(tc.re, syntax.Perl)
 		if err != nil {
