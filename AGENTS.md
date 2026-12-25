@@ -118,6 +118,10 @@ migration in `internal/store/datamigrate.go` both read.
   tokenizer; handles stemming.
 - **Code identifiers** — `"SessionUID"`, `"normalize_match"` — the
   trigram tokenizer finds these even though porter splits them.
+- **Names with punctuation** — `store.go`, `my-plugin`, `isn't` — search
+  for them as written.
+- **Boolean operators** — uppercase `AND`, `OR`, and `NOT` between terms:
+  `webhook NOT stripe`.
 - **Exact phrases** — `'"api key rotation"'` (note the inner double
   quotes).
 - **Narrow scope** early: `agent=cc since=30d workspace=/path` before
@@ -125,8 +129,6 @@ migration in `internal/store/datamigrate.go` both read.
 
 ### Query idioms that DON'T work
 
-- Boolean operators (`AND`, `OR`, `NOT`) — stripped by the normalizer
-  to keep FTS5 safe. Use filter args instead.
 - Regexes — not supported.
 - Short tokens (< 3 chars) — the trigram branch is skipped; porter
   still runs as prefix-match.

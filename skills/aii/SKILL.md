@@ -95,14 +95,16 @@ Each ndjson line is self-contained — no cross-line state to track.
   handles stemming).
 - **Code identifiers** — `"SessionUID"`, `"normalize_match"` (trigram
   tokenizer finds these even though porter splits on case/underscore).
+- **Names with punctuation** — `store.go`, `my-plugin`, `isn't` — search
+  for them as written.
+- **Boolean operators** — uppercase `AND`, `OR`, and `NOT` between terms:
+  `webhook NOT stripe`.
 - **Exact phrases** — `'"api key rotation"'` (inner double quotes).
 - **Narrow scope early** — `agent=cc since=30d workspace=/path`, then
   widen only if empty.
 
 ## Query idioms that DON'T work
 
-- Boolean operators (`AND`, `OR`, `NOT`) — stripped by the normalizer
-  to keep FTS5 safe. Use filter args instead.
 - Regexes — not supported.
 - Short tokens (< 3 chars) — the trigram branch is skipped; porter
   still runs as prefix-match.
