@@ -18,7 +18,7 @@ import (
 // isMeta and some do not. The Claude Code parser stores text with one of
 // these prefixes as role "system", and the data migration relabels
 // stored rows the same way, so both read this list.
-var ClaudeCodeInjectedPrefixes = []string{
+var ClaudeCodeInjectedPrefixes = append([]string{
 	"<local-command-caveat>",
 	"<local-command-stdout>",
 	"<local-command-stderr>",
@@ -34,6 +34,16 @@ var ClaudeCodeInjectedPrefixes = []string{
 	"Another Claude session sent a message:",
 	"This session is being continued from a previous conversation",
 	"Stop hook feedback:",
+}, ClaudeCodeForwardedPrefixes...)
+
+// ClaudeCodeForwardedPrefixes identify automated prompts delivered through
+// the same input channel as human replies.
+var ClaudeCodeForwardedPrefixes = []string{
+	"[Timer tm_",
+	"[Codello watch]",
+	"From session '",
+	"From the Hub, session '",
+	"<agent-message ",
 }
 
 // ClaudeCodeCommandPrefixes start text the user typed as a slash command
