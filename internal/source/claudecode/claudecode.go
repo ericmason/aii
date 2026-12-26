@@ -189,7 +189,7 @@ func (s *Source) scanFile(ctx context.Context, db *store.DB, path string, full, 
 	if upgrade && size >= prev.Size && newOffset < prev.LastOffset {
 		return fmt.Errorf("incomplete read during upgrade at %d, expected at least %d bytes", newOffset, prev.LastOffset)
 	}
-	if upgrade && size == prev.Size && mtimeNs == prev.MtimeNs && !dl.needsRewrite {
+	if upgrade && size == prev.Size && mtimeNs == prev.MtimeNs && newOffset == prev.LastOffset && !dl.needsRewrite {
 		// No new turns. Preserve the session and both full-text indexes.
 		select {
 		case <-ctx.Done():
@@ -637,7 +637,7 @@ func queuedMessage(rec rawLine, offset int64) []store.Message {
 		Mode      string          `json:"commandMode"`
 		Prompt    json.RawMessage `json:"prompt"`
 		Timestamp string          `json:"timestamp"`
-		Human     bool            `json:"humanTurn"`
+		Human     *bool           `json:"humanTurn"`
 		Origin    struct {
 			Kind string `json:"kind"`
 		} `json:"origin"`
@@ -656,7 +656,11 @@ func queuedMessage(rec rawLine, offset int64) []store.Message {
 	}
 	// Codello can deliver timers and other sessions' messages through
 	// the same channel that marks an actual reply as human.
-	human := a.Origin.Kind == "human" || (a.Origin.Kind == "" && a.Human)
+	// An unknown sender is searchable, but cannot establish approval.
+	human := a.Origin.Kind == "human"
+	if a.Human != nil {
+		human = *a.Human && (human || a.Origin.Kind == "")
+	}
 	role := "system"
 	if human && (a.Mode == "prompt" || a.Mode == "") && !rec.IsMeta && !hasAnyPrefix(text, store.ClaudeCodeInjectedPrefixes) {
 		role = "user"

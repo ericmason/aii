@@ -57,6 +57,8 @@ func TestQueuedTurns(t *testing.T) {
 	delivered("peer", `"proceed"`)
 	appendLine(t, path, `{"type":"attachment","sessionId":"s1","attachment":{"type":"queued_command","commandMode":"task-notification","prompt":"job complete"}}`)
 	appendLine(t, path, `{"type":"attachment","sessionId":"s1","timestamp":"2026-01-01T01:02:09Z","attachment":{"type":"queued_command","humanTurn":true,"prompt":"last"}}`)
+	appendLine(t, path, `{"type":"attachment","sessionId":"s1","attachment":{"type":"queued_command","commandMode":"prompt","prompt":"unknown"}}`)
+	appendLine(t, path, `{"type":"attachment","sessionId":"s1","attachment":{"type":"queued_command","origin":{"kind":"human"},"humanTurn":false,"prompt":"automated"}}`)
 	appendLine(t, path, `{"type":"attachment","sessionId":"s1","attachment":{"type":"other","prompt":"ignore"}}`)
 	run()
 	check := func() {
@@ -89,7 +91,7 @@ func TestQueuedTurns(t *testing.T) {
 		if err := rows.Err(); err != nil {
 			t.Fatal(err)
 		}
-		if len(system) != 4 {
+		if len(system) != 6 {
 			t.Errorf("system events %v", system)
 		}
 		if fmt.Sprint(users) != "[yes yes second last]" {
@@ -143,5 +145,44 @@ func TestUpgradeForwardedTurn(t *testing.T) {
 	var role string
 	if err := db.QueryRow("SELECT role FROM messages WHERE content LIKE '[Timer%'").Scan(&role); err != nil || role != "system" {
 		t.Fatalf("timer role %q: %v", role, err)
+	}
+}
+
+// Older parsers could stop on a read error after saving the file's full
+// size and mtime. The upgrade must recover ordinary turns past that offset.
+func TestUpgradePartialRead(t *testing.T) {
+	root := t.TempDir()
+	proj := filepath.Join(root, "proj")
+	if err := os.Mkdir(proj, 0700); err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.OpenForIndex(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	path := filepath.Join(proj, "s1.jsonl")
+	appendLine(t, path, userRecord("first"))
+	appendLine(t, path, userRecord("second"))
+	run := func() {
+		t.Helper()
+		if _, err := indexer.Run(context.Background(), db, []source.Source{&claudecode.Source{Root: root}}, indexer.Options{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run()
+	if _, err := db.Exec("DELETE FROM messages WHERE content='second'"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("UPDATE index_state SET fingerprint='',last_offset=?", len(userRecord("first"))+1); err != nil {
+		t.Fatal(err)
+	}
+	run()
+	run()
+	appendLine(t, path, userRecord("third"))
+	run()
+	var got string
+	if err := db.QueryRow("SELECT group_concat(content, ',') FROM (SELECT content FROM messages ORDER BY ordinal)").Scan(&got); err != nil || got != "first,second,third" {
+		t.Fatalf("recovered %q: %v", got, err)
 	}
 }
