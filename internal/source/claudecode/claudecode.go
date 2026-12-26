@@ -29,6 +29,8 @@ import (
 
 const (
 	agentName = "claude_code"
+	// Existing Claude transcripts need one pass to recover mid-turn prompts.
+	transcriptVersion = "queued-prompts-v1"
 
 	// Truncation budgets for noisy content.
 	maxToolResult = 4 * 1024
@@ -139,6 +141,8 @@ func (s *Source) scanFile(ctx context.Context, db *store.DB, path string, full, 
 		return fmt.Errorf("get state: %w", err)
 	}
 	full = source.FullForFile(full, prev)
+	upgrade := !full && !usageOnly && prev != nil && prev.Fingerprint != transcriptVersion
+	full = full || upgrade
 
 	var startOffset int64
 	truncate := false
@@ -178,6 +182,21 @@ func (s *Source) scanFile(ctx context.Context, db *store.DB, path string, full, 
 		MtimeNs:    mtimeNs,
 		Size:       size,
 		LastOffset: newOffset,
+	}
+	if !usageOnly {
+		state.Fingerprint = transcriptVersion
+	}
+	if upgrade && size >= prev.Size && newOffset < prev.LastOffset {
+		return fmt.Errorf("incomplete read during upgrade at %d, expected at least %d bytes", newOffset, prev.LastOffset)
+	}
+	if upgrade && size == prev.Size && mtimeNs == prev.MtimeNs && !dl.needsRewrite {
+		// No new turns. Preserve the session and both full-text indexes.
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case out <- source.Batch{State: state}:
+		}
+		return nil
 	}
 	if usageOnly {
 		select {
@@ -275,11 +294,12 @@ func nextOrdinalForUID(db *store.DB, uid string) (int, error) {
 // rawLine is the outer envelope common to all Claude Code records.
 // We only decode the fields we care about; unknown fields are ignored.
 type rawLine struct {
-	Type      string          `json:"type"`
-	SessionID string          `json:"sessionId"`
-	CWD       string          `json:"cwd"`
-	Timestamp string          `json:"timestamp"`
-	Message   json.RawMessage `json:"message"`
+	Type       string          `json:"type"`
+	SessionID  string          `json:"sessionId"`
+	CWD        string          `json:"cwd"`
+	Timestamp  string          `json:"timestamp"`
+	Message    json.RawMessage `json:"message"`
+	Attachment json.RawMessage `json:"attachment"`
 	// IsMeta marks text Claude Code injected on the user's behalf: skill
 	// bodies, local-command caveats, messages from other agents.
 	IsMeta bool `json:"isMeta"`
@@ -323,10 +343,11 @@ func parseDelta(ctx context.Context, r io.Reader, startOffset, size int64) (stor
 
 // delta is what one read of a transcript yields.
 type delta struct {
-	sess   store.Session
-	msgs   []store.Message
-	usage  []store.Usage
-	offset int64
+	needsRewrite bool
+	sess         store.Session
+	msgs         []store.Message
+	usage        []store.Usage
+	offset       int64
 	// aiTitle is true when sess.Title came from an ai-title record
 	// rather than being derived from a user message.
 	aiTitle bool
@@ -338,9 +359,10 @@ func parse(ctx context.Context, r io.Reader, startOffset, size int64, path strin
 	var sess store.Session
 	var msgs []store.Message
 	var usage []store.Usage
+	needsRewrite := false
 	aiTitle := false
 	wrap := func(off int64, err error) (delta, error) {
-		return delta{sess: sess, msgs: msgs, usage: usage, offset: off, aiTitle: aiTitle}, err
+		return delta{needsRewrite: needsRewrite, sess: sess, msgs: msgs, usage: usage, offset: off, aiTitle: aiTitle}, err
 	}
 
 	br := bufio.NewReaderSize(io.LimitReader(r, size-startOffset), scannerInitial)
@@ -358,8 +380,7 @@ func parse(ctx context.Context, r io.Reader, startOffset, size int64, path strin
 		lineStart := offset
 		line, n, terminated, tooLong, err := readLine(br, scannerMax)
 		if err != nil {
-			log.Printf("claudecode: read error at offset %d: %v", lastCompleteOffset, err)
-			break
+			return wrap(lastCompleteOffset, fmt.Errorf("read at offset %d: %w", lastCompleteOffset, err))
 		}
 		if n == 0 {
 			break // EOF
@@ -385,15 +406,14 @@ func parse(ctx context.Context, r io.Reader, startOffset, size int64, path strin
 		if bytes.Contains(trimmed, []byte(`"usage"`)) {
 			usage = append(usage, lineUsage(trimmed, lineStart, path)...)
 		}
-		if m, ok := handleLine(trimmed, lineStart, &sess, ordinal); ok {
-			for _, em := range m {
-				em.Ordinal = ordinal
-				ordinal++
-				msgs = append(msgs, em)
-			}
+		m, recovered := handleLine(trimmed, lineStart, &sess)
+		needsRewrite = needsRewrite || recovered
+		for _, em := range m {
+			em.Ordinal = ordinal
+			ordinal++
+			msgs = append(msgs, em)
 		}
 	}
-
 	// Only ai-title records set the title while reading lines.
 	aiTitle = sess.Title != ""
 
@@ -559,12 +579,12 @@ func readLine(br *bufio.Reader, max int) (line []byte, n int64, terminated, tooL
 }
 
 // handleLine decodes a single JSONL record and returns 0, 1, or 2 messages.
-// It also updates per-session metadata on `sess` in place. The bool is true
-// if the line was parseable (even if it produced no messages).
+// It also updates per-session metadata on `sess` in place. The bool marks
+// turns older indexes skipped or attributed to the user in error.
 //
 // `lineStart` is the byte offset where this line began in the file, used
 // to set Message.SourceOffset.
-func handleLine(line []byte, lineStart int64, sess *store.Session, _ int) ([]store.Message, bool) {
+func handleLine(line []byte, lineStart int64, sess *store.Session) ([]store.Message, bool) {
 	var rec rawLine
 	if err := json.Unmarshal(line, &rec); err != nil {
 		log.Printf("claudecode: bad json at offset %d: %v", lineStart, err)
@@ -580,27 +600,68 @@ func handleLine(line []byte, lineStart int64, sess *store.Session, _ int) ([]sto
 	}
 
 	switch rec.Type {
+	case "attachment":
+		m := queuedMessage(rec, lineStart)
+		return m, len(m) > 0
 	case "user":
-		return userMessage(rec, lineStart), true
+		m := userMessage(rec, lineStart)
+		return m, len(m) > 0 && m[0].Role == "system" && hasAnyPrefix(m[0].Content, store.ClaudeCodeForwardedPrefixes)
 	case "assistant":
-		return assistantMessage(rec, lineStart), true
+		return assistantMessage(rec, lineStart), false
 	case "ai-title":
 		// A resumed or forked file can hold records from another session;
 		// only take this session's own title.
 		if rec.SessionID != "" && sess.UID != "" && rec.SessionID != sess.UID {
-			return nil, true
+			return nil, false
 		}
 		if t := strings.Join(strings.Fields(rec.AITitle), " "); t != "" {
 			sess.Title = truncateRunes(t, maxTitleRunes)
 		}
-		return nil, true
+		return nil, false
 	case "progress", "hook_progress", "file-history-snapshot",
 		"queue-operation", "system", "last-prompt":
-		return nil, true
+		return nil, false
 	default:
 		// Unknown type: ignore silently, forward-compatible.
-		return nil, true
+		return nil, false
 	}
+}
+
+// Claude delivers a prompt either as a normal user record or, when it
+// interrupts a running turn, as a queued_command attachment. Enqueue
+// and remove records are bookkeeping, including for cancelled prompts.
+// Reading only delivery records works across incremental scan boundaries.
+func queuedMessage(rec rawLine, offset int64) []store.Message {
+	var a struct {
+		Type      string          `json:"type"`
+		Mode      string          `json:"commandMode"`
+		Prompt    json.RawMessage `json:"prompt"`
+		Timestamp string          `json:"timestamp"`
+		Human     bool            `json:"humanTurn"`
+		Origin    struct {
+			Kind string `json:"kind"`
+		} `json:"origin"`
+	}
+	if json.Unmarshal(rec.Attachment, &a) != nil || a.Type != "queued_command" {
+		return nil
+	}
+	text, _ := extractUserContent(a.Prompt)
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return nil
+	}
+	ts := parseTS(a.Timestamp)
+	if ts == 0 {
+		ts = parseTS(rec.Timestamp)
+	}
+	// Codello can deliver timers and other sessions' messages through
+	// the same channel that marks an actual reply as human.
+	human := a.Origin.Kind == "human" || (a.Origin.Kind == "" && a.Human)
+	role := "system"
+	if human && (a.Mode == "prompt" || a.Mode == "") && !rec.IsMeta && !hasAnyPrefix(text, store.ClaudeCodeInjectedPrefixes) {
+		role = "user"
+	}
+	return []store.Message{{Role: role, TS: ts, Content: text, SourceOffset: offset}}
 }
 
 // userMessage extracts up to two messages from a "type":"user" line: what

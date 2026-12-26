@@ -111,6 +111,8 @@ Each ndjson line is self-contained — no cross-line state to track.
 
 ## Role filter
 
+Claude Code records some mid-turn replies as queued attachments. AII uses the original prompt time when available and indexes the delivery once. An enqueue alone does not prove delivery. When reconstructing an approval, check the raw transcript for queued, cancelled and delivered messages and verify who sent them. Recovered replies can shift older citations.
+
 - `role=user` — **only what the user typed.** High-signal when
   reconstructing "what was I trying to do?" vs. "what did the previous
   agent say?".

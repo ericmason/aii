@@ -8,6 +8,10 @@ called out under **Changed** when they happen.
 
 ## [Unreleased]
 
+### Fixed
+
+- Claude Code searches now include prompts delivered while the agent was working. The next index run rereads available Claude Code transcripts once. Recovered messages can shift later message numbers in those sessions. Timers and forwarded agent messages appear as system messages.
+
 ## [0.7.0] - 2026-12-25
 
 ### Added
