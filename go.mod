@@ -9,8 +9,8 @@ require (
 	github.com/charmbracelet/lipgloss v1.1.0
 	github.com/mark3labs/mcp-go v1.8.0
 	golang.org/x/crypto v0.45.0
-	golang.org/x/sys v0.49.0
-	golang.org/x/term v0.37.0
+	golang.org/x/sys v0.50.0
+	golang.org/x/term v0.48.0
 	modernc.org/sqlite v1.64.0
 )
 
