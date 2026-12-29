@@ -6,7 +6,7 @@ require (
 	filippo.io/age v1.3.1
 	github.com/charmbracelet/bubbles v1.0.0
 	github.com/charmbracelet/bubbletea v1.3.10
-	github.com/charmbracelet/lipgloss v1.1.0
+	github.com/charmbracelet/lipgloss v1.1.1
 	github.com/mark3labs/mcp-go v1.8.0
 	golang.org/x/crypto v0.45.0
 	golang.org/x/sys v0.49.0
