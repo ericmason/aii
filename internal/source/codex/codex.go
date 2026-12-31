@@ -76,10 +76,20 @@ type responseItemHead struct {
 	Role string `json:"role"`
 }
 
-// Content element shared across message + reasoning payloads.
+// Messages, reasoning and tool results can contain text blocks.
 type contentPart struct {
 	Type string `json:"type"`
 	Text string `json:"text"`
+}
+
+func joinText(blocks []contentPart) string {
+	var parts []string
+	for _, block := range blocks {
+		if block.Text != "" {
+			parts = append(parts, block.Text)
+		}
+	}
+	return strings.Join(parts, "\n")
 }
 
 type messagePayload struct {
@@ -95,10 +105,10 @@ type reasoningPayload struct {
 	EncryptedContent string        `json:"encrypted_content"`
 }
 
-type functionCallPayload struct {
-	Type      string `json:"type"`
+type toolCallPayload struct {
 	Name      string `json:"name"`
 	Arguments string `json:"arguments"`
+	Input     string `json:"input"`
 }
 
 // turn_context payload: names the model for the turns that follow.
@@ -141,9 +151,8 @@ func tokenSnapshot(t *codexTokenUsage, ts int64, model string) store.Usage {
 	}
 }
 
-type functionCallOutputPayload struct {
-	Type   string `json:"type"`
-	Output string `json:"output"`
+type toolOutputPayload struct {
+	Output json.RawMessage `json:"output"`
 }
 
 func (s *Source) scanRollouts(ctx context.Context, db *store.DB, full bool, sent map[string]bool, out chan<- srcpkg.Batch, root string) error {
@@ -499,14 +508,7 @@ func buildMessage(head responseItemHead, payload json.RawMessage, ts int64) (sto
 		if role != "user" && role != "assistant" {
 			return store.Message{}, false
 		}
-		var parts []string
-		for _, p := range m.Content {
-			if p.Text != "" {
-				parts = append(parts, p.Text)
-			}
-		}
-		text := strings.Join(parts, "\n")
-		text = strings.TrimSpace(text)
+		text := strings.TrimSpace(joinText(m.Content))
 		if text == "" {
 			return store.Message{}, false
 		}
@@ -538,22 +540,37 @@ func buildMessage(head responseItemHead, payload json.RawMessage, ts int64) (sto
 		}
 		return store.Message{Role: "thinking", TS: ts, Content: text}, true
 
-	case "function_call":
-		var fc functionCallPayload
-		if err := json.Unmarshal(payload, &fc); err != nil {
+	case "function_call", "custom_tool_call":
+		var call toolCallPayload
+		if err := json.Unmarshal(payload, &call); err != nil {
 			return store.Message{}, false
 		}
-		args := truncateBytes(fc.Arguments, 1024)
-		content := "[tool_call name=" + fc.Name + "] " + args
+		args := call.Arguments
+		if head.Type == "custom_tool_call" {
+			args = call.Input
+		}
+		content := "[tool_call name=" + call.Name + "] " + truncateBytes(args, 1024)
 		return store.Message{Role: "tool", TS: ts, Content: content}, true
 
-	case "function_call_output":
-		var fo functionCallOutputPayload
-		if err := json.Unmarshal(payload, &fo); err != nil {
+	case "function_call_output", "custom_tool_call_output":
+		var result toolOutputPayload
+		if err := json.Unmarshal(payload, &result); err != nil {
 			return store.Message{}, false
 		}
-		out := truncateBytes(fo.Output, 4096)
-		return store.Message{Role: "tool", TS: ts, Content: "[tool_result] " + out}, true
+		var out string
+		if len(result.Output) > 0 && result.Output[0] == '[' {
+			var blocks []contentPart
+			if err := json.Unmarshal(result.Output, &blocks); err != nil {
+				return store.Message{}, false
+			}
+			out = joinText(blocks)
+			if out == "" {
+				return store.Message{}, false
+			}
+		} else if err := json.Unmarshal(result.Output, &out); err != nil {
+			return store.Message{}, false
+		}
+		return store.Message{Role: "tool", TS: ts, Content: "[tool_result] " + truncateBytes(out, 4096)}, true
 	}
 	return store.Message{}, false
 }
