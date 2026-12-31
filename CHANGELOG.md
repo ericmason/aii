@@ -10,6 +10,7 @@ called out under **Changed** when they happen.
 
 ### Fixed
 
+- `aii search` and `aii show` now include Codex custom tool calls and text results from both custom and ordinary tools, including results split into blocks. To recover older calls, run `aii index --source codex --full`. Reindexing can shift later message numbers in those sessions.
 - Claude Code searches now include prompts delivered while the agent was working. The next index run rereads available Claude Code transcripts once. Recovered messages can shift later message numbers in those sessions. Timers and forwarded agent messages appear as system messages.
 
 ## [0.7.0] - 2026-12-25
